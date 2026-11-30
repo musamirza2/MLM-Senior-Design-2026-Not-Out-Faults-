@@ -14,7 +14,7 @@
 
 //
 
-#define UART_BAUD_RATE   115200 // Match the console during initial CH343 testing.
+#define UART_BAUD_RATE   921600 // Match the console during initial CH343 testing.
 #define RX_BUF_SIZE      1024
 
 // ESP32-S3 UART0 connected to the CH343 USB-to-UART bridge.
