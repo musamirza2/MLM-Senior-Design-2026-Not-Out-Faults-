@@ -1,0 +1,2 @@
+# Append after sdkconfig.defaults in an isolated legacy test build.
+CONFIG_UART_LEGACY_CSV_TEST=y

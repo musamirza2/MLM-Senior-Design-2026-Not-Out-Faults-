@@ -1,0 +1,12 @@
+menu "Fault indicator output"
+
+    config LCD_TEST_MODE
+        bool "Redirect LCD output to the native USB console"
+        default n
+        help
+            Build a test-only LCD backend that keeps the lcd_* API but does not
+            access I2C. LCD text is written to the ESP-IDF log instead.
+
+            Leave disabled for the normal hardware build with a physical LCD.
+
+endmenu

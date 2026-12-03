@@ -1,5 +1,11 @@
+if(CONFIG_UART_LEGACY_CSV_TEST)
+    set(communication_sources "src/uart_init.c")
+else()
+    set(communication_sources "src/uart_buffer.c")
+endif()
+
 idf_component_register(
-    SRCS "src/uart_init.c" "src/uart_buffer.c"
+    SRCS ${communication_sources}
     INCLUDE_DIRS "include"
     REQUIRES esp_driver_uart drivers model fault_indicators driver
 )

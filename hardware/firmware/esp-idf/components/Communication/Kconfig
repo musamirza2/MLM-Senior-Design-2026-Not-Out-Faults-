@@ -1,0 +1,11 @@
+menu "UART application mode"
+
+    config UART_LEGACY_CSV_TEST
+        bool "Build the legacy CSV UART diagnostic instead of the binary pipeline"
+        default n
+        help
+            Selects uart_init.c and the legacy CSV startup path exclusively.
+            Leave disabled for uart_buffer.c and the staged binary pipeline.
+            The legacy MATLAB baud and PRED response are not validated here.
+
+endmenu
