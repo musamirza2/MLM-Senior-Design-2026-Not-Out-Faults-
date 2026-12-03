@@ -1,0 +1,2 @@
+# Append after sdkconfig.defaults for an isolated board test without an LCD.
+CONFIG_LCD_TEST_MODE=y
