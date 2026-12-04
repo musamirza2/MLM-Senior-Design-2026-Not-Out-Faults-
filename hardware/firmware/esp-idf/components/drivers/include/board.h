@@ -15,7 +15,11 @@
 
 //
 
+<<<<<<< HEAD
 #define UART_BAUD_RATE   921600 // Binary sample link; console uses native USB.
+=======
+#define UART_BAUD_RATE   921600 // Match the console during initial CH343 testing.
+>>>>>>> aff1158eabb383b61bd4ed212d178e51f36d27e8
 #define RX_BUF_SIZE      1024
 
 // Initial UART pipeline resource settings (bench validation required).
