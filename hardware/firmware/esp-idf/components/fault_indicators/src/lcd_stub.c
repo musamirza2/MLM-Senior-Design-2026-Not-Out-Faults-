@@ -8,7 +8,6 @@
 static const char *TAG = "lcd_stub";
 static unsigned current_row = 1;
 
-
 void lcd_init(void)
 {
     current_row = 1;

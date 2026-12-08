@@ -930,7 +930,6 @@ static bool stats_sample_fresh(const uart_rx_stats_t *stats, int64_t now_us) {
            now_us - stats->last_accepted_time_us < UART_STALE_TIMEOUT_US;
 }
 
-
 void lcd_prediction_task(void *pvParameters) {
     (void)pvParameters;
 
