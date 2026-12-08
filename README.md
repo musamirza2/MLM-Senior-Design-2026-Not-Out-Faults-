@@ -2,7 +2,7 @@
 
 A prototype that uses machine learning to detect faults in a simulated three-phase transmission line. MATLAB/Simulink generates healthy and fault events, Jupyter notebooks turn those signals into features and train a model, and the ESP32-S3 firmware provides the embedded side of the system.
 
-![alt text](faultdetection_diagram2.png)
+![alt text](systemOverview.png)
 
 
 ## System Overview
