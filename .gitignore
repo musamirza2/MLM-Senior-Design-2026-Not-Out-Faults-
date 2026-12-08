@@ -40,6 +40,7 @@ Thumbs.db
 *.log
 *.tmp
 *.temp
+Text_files/
 
 # Generated modeling artifacts
 model_artifacts/
@@ -51,3 +52,8 @@ hardware/firmware/**/*.bin
 hardware/firmware/**/*.elf
 hardware/firmware/**/*.map
 hardware/firmware/**/sdkconfig.old
+hardware/firmware/**/sdkconfig.s3-full
+hardware/firmware/**/sdkconfig.s3-full.old
+hardware/firmware/**/sdkconfig.s3-test
+hardware/firmware/**/build-s3-full/
+hardware/firmware/**/build-s3-test/

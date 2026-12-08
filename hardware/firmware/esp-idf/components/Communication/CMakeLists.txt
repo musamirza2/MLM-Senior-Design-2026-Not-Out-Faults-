@@ -7,5 +7,6 @@ endif()
 idf_component_register(
     SRCS ${communication_sources}
     INCLUDE_DIRS "include"
-    REQUIRES esp_driver_uart drivers model fault_indicators driver esp_timer
+    REQUIRES esp_driver_uart drivers model fault_indicators driver
+    PRIV_REQUIRES esp_timer
 )

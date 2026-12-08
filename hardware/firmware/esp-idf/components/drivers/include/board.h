@@ -1,5 +1,4 @@
 
-
 #ifndef BOARD_H
 #define BOARD_H
 
@@ -15,11 +14,12 @@
 
 //
 
-#define UART_BAUD_RATE   921600 // Match the console during initial CH343 testing.
+#define UART_BAUD_RATE   921600 // Binary sample link; console uses native USB.
 #define RX_BUF_SIZE      1024
 
 // Initial UART pipeline resource settings (bench validation required).
 #define UART_RX_EVENT_QUEUE_SIZE     32
+#define UART_PROCESSING_QUEUE_LENGTH 128
 #define UART_RX_FIFO_FULL_THRESHOLD  17
 #define UART_RX_TIMEOUT_SYMBOLS      2
 #define UART_RX_TASK_STACK_SIZE      4096
