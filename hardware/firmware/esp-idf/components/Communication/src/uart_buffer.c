@@ -1,4 +1,7 @@
 #include <stdbool.h>
+#include <string.h>
+#include <stdio.h>
+#include <inttypes.h>
 #include "sdkconfig.h"
 #include "uart_buffer.h"
 #include "freertos/FreeRTOS.h"
@@ -10,14 +13,19 @@
 #include "peripherals.h"
 #include "lcd.h"
 #include "freertos/queue.h"
+#include "esp_timer.h"
 
 #define PIPELINE_START_BIT       BIT0
 #define PIPELINE_STOP_BIT        BIT1
 #define PIPELINE_RX_STOPPED_BIT  BIT2
 #define PIPELINE_UI_STOPPED_BIT  BIT3
-#define PIPELINE_DATA_RX_BIT     BIT4
 #define PIPELINE_STOP_TIMEOUT_MS 1000
 
+#define UART_FRAME_SIZE 17 // 2 bytes header + 1 byte seq + 12 bytes data + 2 bytes CRC
+#define UART_UI_REFRESH_MS 50
+#define UART_STATS_PERIOD_MS 1000
+#define UART_RX_CHUNKS_PER_PASS 16
+#define UART_STALE_TIMEOUT_US (50LL * 1000LL)
 
 typedef enum {
     PIPELINE_UNINITIALIZED,
@@ -34,10 +42,72 @@ typedef struct {
     EventGroupHandle_t lifecycle_events;
     TaskHandle_t rx_task;
     TaskHandle_t ui_task;
+    QueueHandle_t lcd_samples; // Queue for passing decoded samples to the LCD task.
 } uart_resources_t;
+
+
+
+typedef struct {
+    uint8_t bytes[UART_FRAME_SIZE];
+    size_t length;
+} uart_parser_t;
+
+typedef struct {
+    bool baseline_valid;
+    uint8_t last_accepted_seq;
+    uint64_t generation;
+    uint64_t accepted_ordinal;
+    int64_t accepted_time_us;
+    bool stale;
+} sequence_state_t;
+
+typedef struct {
+    decoded_sample_t sample;
+    uint64_t generation;
+    int64_t accepted_time_us;
+} lcd_sample_t;
+
+
+typedef struct {
+    uart_parser_t parser;
+    sequence_state_t sequence;
+    uart_rx_stats_t stats;
+    int64_t parser_started_time_us;
+} rx_context_t;
 
 static uart_resources_t resources;
 static const char *TAG = "UART_Buffer";
+
+static portMUX_TYPE stats_lock = portMUX_INITIALIZER_UNLOCKED;
+static uart_rx_stats_t rx_stats;
+
+static TickType_t ticks_at_least_one(uint32_t milliseconds) {
+    TickType_t ticks = pdMS_TO_TICKS(milliseconds);
+    return ticks > 0 ? ticks : 1;
+}
+
+static void stats_publish(const uart_rx_stats_t *stats) {
+    portENTER_CRITICAL(&stats_lock);
+    // The UI owns this counter; RX publication must preserve it.
+    uint64_t display_updates = rx_stats.display_updates;
+    rx_stats = *stats;
+    rx_stats.display_updates = display_updates;
+    portEXIT_CRITICAL(&stats_lock);
+}
+
+esp_err_t uart_get_rx_stats(uart_rx_stats_t *out) {
+    if (out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    portENTER_CRITICAL(&stats_lock);
+    *out = rx_stats;
+    portEXIT_CRITICAL(&stats_lock);
+
+    return ESP_OK;
+}
+
+
 
 static bool valid_port(uart_port_t port) {
     return port >= UART_NUM_0 && port < UART_NUM_MAX;
@@ -57,6 +127,16 @@ esp_err_t pipeline_init(void) {
     if (resources.lifecycle_events == NULL) {
         return ESP_ERR_NO_MEM;
     }
+    resources.lcd_samples = xQueueCreate(1, sizeof(lcd_sample_t));
+    if (resources.lcd_samples == NULL) {
+        vEventGroupDelete(resources.lifecycle_events);
+        resources.lifecycle_events = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    // Reset counters to zero at successful initialization
+    portENTER_CRITICAL(&stats_lock);
+    rx_stats = (uart_rx_stats_t){0};
+    portEXIT_CRITICAL(&stats_lock);
 
     resources.state = PIPELINE_INITIALIZED;
     return ESP_OK;
@@ -196,6 +276,11 @@ esp_err_t pipeline_stop(void) {
         resources.uart_events = NULL;
     }
 
+    // delete the queue for passing samples to lcd task
+    vQueueDelete(resources.lcd_samples);
+    resources.lcd_samples = NULL;
+
+    // delete the event group
     vEventGroupDelete(resources.lifecycle_events);
     resources.lifecycle_events = NULL;
     resources.state = PIPELINE_UNINITIALIZED;
@@ -227,8 +312,10 @@ esp_err_t pipeline_start(void) {
 
     resources.state = PIPELINE_RUNNING;
     xEventGroupSetBits(resources.lifecycle_events, PIPELINE_START_BIT);
-    ESP_LOGI(TAG, "S0 started: UART%d %d baud; receiver idle, no decoding or predictions",
-             (int)UART_PORT_NUM, UART_BAUD_RATE);
+    ESP_LOGI(TAG,
+             "S2 started: UART%d %d baud; frame decoding enabled, no predictions",
+             (int)UART_PORT_NUM,
+             UART_BAUD_RATE);
     return ESP_OK;
 
 fail:
@@ -250,74 +337,443 @@ static void task_park(EventBits_t stopped_bit) {
     vTaskSuspend(NULL);
 }
 
-/*
-void uart_Ring_Buffer_task(void *pvParameters) {
-    (void)pvParameters;
-    if (task_wait_for_start()) { 
-        // S0 deliberately does not read UART input. Byte reception starts in S1.
-        xEventGroupWaitBits(resources.lifecycle_events, PIPELINE_STOP_BIT,
-                             pdFALSE, pdTRUE, portMAX_DELAY);
+static uint16_t crc16_ibm3740(const uint8_t *data, size_t length) {
+    uint16_t crc = 0xFFFF;
+
+    for (size_t i = 0; i < length; ++i) {
+        crc ^= (uint16_t)data[i] << 8;
+
+        for (int bit = 0; bit < 8; ++bit) {
+            if ((crc & 0x8000u) != 0) {
+                crc = (uint16_t)((crc << 1) ^ 0x1021u);
+            } else {
+                crc = (uint16_t)(crc << 1);
+            }
+        }
     }
-    task_park(PIPELINE_RX_STOPPED_BIT);
+
+    return crc;
 }
 
-void lcd_prediction_task(void *pvParameters) {
-    (void)pvParameters;
-    if (task_wait_for_start()) {
-        // If received data, display message
-        lcd_send_command(0x80);
-        lcd_print("DATA UNAVAILABLE");
-        lcd_send_command(0xC0);
-        lcd_print("S0: RX IDLE     ");
-        xEventGroupWaitBits(resources.lifecycle_events, PIPELINE_STOP_BIT,
-                             pdFALSE, pdTRUE, portMAX_DELAY);
-    }
-    task_park(PIPELINE_UI_STOPPED_BIT);
+static int16_t decode_i16_le(const uint8_t *bytes) {
+    uint16_t raw = (uint16_t)bytes[0] |
+                   ((uint16_t)bytes[1] << 8);
+
+    int32_t signed_value = (raw >= 0x8000u)
+                         ? (int32_t)raw - 65536
+                         : (int32_t)raw;
+
+    return (int16_t)signed_value;
 }
-*/
+
+static void parser_reset(uart_parser_t *parser) {
+    if (parser != NULL) {
+        /*
+         * Previous bytes do not need clearing. Only bytes below length
+         * are considered valid.
+         */
+        parser->length = 0;
+    }
+}
+
+static bool parse_uart_data(const uint8_t *data,
+                            size_t length,
+                            decoded_sample_t *sample) {
+    if (data == NULL || sample == NULL || length != UART_FRAME_SIZE) {
+        return false;
+    }
+
+    if (data[0] != 0xA5 || data[1] != 0x5A) {
+        return false;
+    }
+
+    uint16_t calculated_crc = crc16_ibm3740(data, 15);
+
+    /* CRC low byte first on the wire. */
+    uint16_t received_crc = (uint16_t)data[15] |
+                            ((uint16_t)data[16] << 8);
+
+    if (calculated_crc != received_crc) {
+        return false;
+    }
+
+    decoded_sample_t decoded = {
+        .seq = data[2],
+        .va = decode_i16_le(&data[3]),
+        .vb = decode_i16_le(&data[5]),
+        .vc = decode_i16_le(&data[7]),
+        .ia = decode_i16_le(&data[9]),
+        .ib = decode_i16_le(&data[11]),
+        .ic = decode_i16_le(&data[13]),
+    };
+
+    *sample = decoded;
+    return true;
+}
+
+static void parser_discard_first(uart_parser_t *parser,
+                                  uart_rx_stats_t *stats) {
+    if (parser->length == 0) {
+        return;
+    }
+
+    --parser->length;
+
+    if (parser->length > 0) {
+        memmove(parser->bytes,
+                parser->bytes + 1,
+                parser->length);
+    }
+
+    ++stats->resync_bytes;
+}
+
+typedef void (*sample_callback_t)(const decoded_sample_t *sample,
+                                  void *context);
+
+static void parser_feed(uart_parser_t *parser,
+                         const uint8_t *data,
+                         size_t length,
+                         sample_callback_t on_sample,
+                         void *context,
+                         uart_rx_stats_t *stats) {
+    if (parser == NULL || data == NULL || stats == NULL) {
+        return;
+    }
+
+    for (size_t i = 0; i < length; ++i) {
+        /*
+         * Normal operation always leaves length below UART_FRAME_SIZE
+         * before appending. Guard against invalid caller state.
+         */
+        if (parser->length >= UART_FRAME_SIZE) {
+            parser_reset(parser);
+            ++stats->api_errors;
+        }
+
+        parser->bytes[parser->length++] = data[i];
+
+        while (parser->length > 0) {
+            if (parser->bytes[0] != 0xA5) {
+                parser_discard_first(parser, stats);
+                continue;
+            }
+
+            if (parser->length < 2) {
+                break;  // Preserve a partial A5 header.
+            }
+
+            if (parser->bytes[1] != 0x5A) {
+                parser_discard_first(parser, stats);
+                continue;
+            }
+
+            if (parser->length < UART_FRAME_SIZE) {
+                break;  // Preserve the partial frame across reads.
+            }
+
+            decoded_sample_t sample;
+
+            if (parse_uart_data(parser->bytes,
+                                UART_FRAME_SIZE,
+                                &sample)) {
+                ++stats->valid_frames;
+                parser_reset(parser);
+
+                if (on_sample != NULL) {
+                    on_sample(&sample, context);
+                }
+
+                break;
+            }
+
+            /*
+             * Header is correct and the candidate has 17 bytes,
+             * so rejection here is a CRC failure.
+             *
+             * Discard one byte and immediately rescan the suffix.
+             */
+            ++stats->crc_failures;
+            parser_discard_first(parser, stats);
+        }
+    }
+}
+
+static void sample_to_lcd(const decoded_sample_t *sample, void *context) {
+    rx_context_t *rx = context;
+    lcd_sample_t mailbox_sample = {
+        .sample = *sample,
+        .generation = rx->sequence.generation,
+        .accepted_time_us = rx->sequence.accepted_time_us,
+    };
+
+    /*
+     * Latest-sample diagnostic mailbox only.
+     * This is not the ordered processing queue required in S3.
+     */
+    if (xQueueOverwrite(resources.lcd_samples, &mailbox_sample) != pdPASS) {
+        ++rx->stats.mailbox_errors;
+    }
+}
+
+static void rx_on_frame(const decoded_sample_t *sample, void *context) {
+    rx_context_t *rx = context;
+    uart_rx_stats_t *stats = &rx->stats;
+    sequence_state_t *sequence = &rx->sequence;
+
+    if (sequence->baseline_valid) {
+        if (sample->seq == sequence->last_accepted_seq) {
+            ++stats->duplicate_frames;
+            return;  // Do not send duplicates to the LCD.
+        }
+
+        if (sample->seq != (uint8_t)(sequence->last_accepted_seq + 1u)) {
+            ++stats->sequence_discontinuities;
+            ++sequence->generation;
+        }
+    } else if (sequence->generation == 0) {
+        sequence->generation = 1;
+    }
+
+    sequence->baseline_valid = true;
+    sequence->last_accepted_seq = sample->seq;
+    sequence->accepted_ordinal++;
+    sequence->accepted_time_us = esp_timer_get_time();
+    sequence->stale = false;
+    stats->last_accepted_time_us = sequence->accepted_time_us;
+    stats->stream_generation = sequence->generation;
+    stats->stream_stale = false;
+
+
+
+    ++stats->accepted_frames;
+
+    sample_to_lcd(sample, rx);
+}
+
+static void sequence_reset(sequence_state_t *sequence) {
+    sequence->baseline_valid = false;
+    sequence->last_accepted_seq = 0;
+    sequence->generation++;
+}
+
+static void stream_mark_stale(rx_context_t *rx) {
+    if (rx->sequence.stale) {
+        return;
+    }
+
+    sequence_reset(&rx->sequence);
+    rx->sequence.stale = true;
+    rx->parser_started_time_us = 0;
+    rx->stats.stream_generation = rx->sequence.generation;
+    rx->stats.stream_stale = true;
+    ++rx->stats.stale_transitions;
+    parser_reset(&rx->parser);
+
+    if (uart_flush_input(UART_PORT_NUM) != ESP_OK) {
+        ++rx->stats.api_errors;
+    }
+}
+
+static bool stream_expired(const rx_context_t *rx, int64_t now_us) {
+    if (!rx->sequence.stale &&
+        rx->sequence.accepted_time_us != 0 &&
+        now_us >= rx->sequence.accepted_time_us &&
+        now_us - rx->sequence.accepted_time_us >= UART_STALE_TIMEOUT_US) {
+        return true;
+    }
+
+    return rx->parser.length > 0 &&
+           rx->parser_started_time_us != 0 &&
+           now_us >= rx->parser_started_time_us &&
+           now_us - rx->parser_started_time_us >= UART_STALE_TIMEOUT_US;
+}
+
+static bool event_requires_discard(const uart_event_t *event,
+                                   uart_rx_stats_t *stats) {
+    switch (event->type) {
+        case UART_FIFO_OVF:
+        case UART_BUFFER_FULL:
+        case UART_FRAME_ERR:
+        case UART_PARITY_ERR:
+        case UART_BREAK:
+            ++stats->uart_errors;
+            return true;
+
+        default:
+            return false;
+    }
+}
+
+static bool service_pending_events(uart_rx_stats_t *stats) {
+    uart_event_t event;
+    bool discard = false;
+
+    /*
+     * Bounded event draining. Old UART_DATA size fields are not used
+     * as promises that those bytes are still present.
+     */
+    for (unsigned i = 0; i < UART_RX_EVENT_QUEUE_SIZE; ++i) {
+        if (xQueueReceive(resources.uart_events, &event, 0) != pdTRUE) {
+            break;
+        }
+
+        if (event_requires_discard(&event, stats)) {
+            discard = true;
+        }
+    }
+
+    return discard;
+}
+
+static void discard_uart_input(rx_context_t *rx) {
+    parser_reset(&rx->parser);
+    rx->parser_started_time_us = 0;
+    stream_mark_stale(rx);
+    ++rx->stats.input_discards;
+}
+
 
 void uart_Ring_Buffer_task(void *pvParameters) {
     (void)pvParameters;
 
     uint8_t rx_chunk[64];
-    uart_event_t event;
-    bool data_reported = false;
+    rx_context_t rx = {0};
 
-    TickType_t timeout = pdMS_TO_TICKS(10);
-    if (timeout == 0) {
-        timeout = 1;
-    }
+    TickType_t event_timeout = ticks_at_least_one(10);
+
 
     if (task_wait_for_start()) {
         while ((xEventGroupGetBits(resources.lifecycle_events) &
                 PIPELINE_STOP_BIT) == 0) {
 
-            // Block for an event, but wake periodically to check shutdown.
-            if (xQueueReceive(resources.uart_events, &event,
-                              timeout) == pdTRUE) {
-                if (event.type == UART_FIFO_OVF    ||
-                    event.type == UART_BUFFER_FULL ||
-                    event.type == UART_FRAME_ERR   ||
-                    event.type == UART_PARITY_ERR  ||
-                    event.type == UART_BREAK) {
-                    // Discard uncertain input for this basic reception test.
-                    uart_flush_input(UART_PORT_NUM);
-                    continue;
+            size_t available = 0;
+
+            if (uart_get_buffered_data_len(UART_PORT_NUM,
+                                           &available) != ESP_OK) {
+                ++rx.stats.api_errors;
+                stats_publish(&rx.stats);
+                vTaskDelay(1);
+                continue;
+            }
+
+            if (available > rx.stats.rx_high_water) {
+                rx.stats.rx_high_water = (uint32_t)available;
+            }
+
+            /*
+             * Do not wait for another event when bytes are already
+             * buffered. Otherwise block until data or timeout.
+             */
+            uart_event_t event;
+            bool discard = false;
+            TickType_t wait = available > 0 ? 0 : event_timeout;
+
+            if (xQueueReceive(resources.uart_events,
+                              &event,
+                              wait) == pdTRUE) {
+                discard = event_requires_discard(&event, &rx.stats);
+            }
+
+            if (stream_expired(&rx, esp_timer_get_time())) {
+                stream_mark_stale(&rx);
+                stats_publish(&rx.stats);
+                continue;
+            }
+
+            if (service_pending_events(&rx.stats)) {
+                discard = true;
+            }
+
+            if (discard) {
+                discard_uart_input(&rx);
+                stats_publish(&rx.stats);
+                continue;
+            }
+
+            /*
+             * Drain bounded chunks, checking stop/error events between
+             * chunks. The next outer pass continues any remaining data.
+             */
+            for (unsigned chunk = 0;
+                 chunk < UART_RX_CHUNKS_PER_PASS;
+                 ++chunk) {
+
+                if ((xEventGroupGetBits(resources.lifecycle_events) &
+                     PIPELINE_STOP_BIT) != 0) {
+                    break;
+                }
+
+                if (service_pending_events(&rx.stats)) {
+                    discard_uart_input(&rx);
+                    break;
+                }
+
+                if (stream_expired(&rx, esp_timer_get_time())) {
+                    stream_mark_stale(&rx);
+                    break;
+                }
+
+                if (uart_get_buffered_data_len(UART_PORT_NUM,
+                                               &available) != ESP_OK) {
+                    ++rx.stats.api_errors;
+                    break;
+                }
+
+                if (available > rx.stats.rx_high_water) {
+                    rx.stats.rx_high_water = (uint32_t)available;
+                }
+
+                if (available == 0) {
+                    break;
+                }
+
+                size_t requested = available < sizeof(rx_chunk)
+                                 ? available
+                                 : sizeof(rx_chunk);
+
+                int len = uart_read_bytes(UART_PORT_NUM,
+                                           rx_chunk,
+                                           requested,
+                                           0);
+
+                if (len < 0) {
+                    ++rx.stats.api_errors;
+                    break;
+                }
+
+                if (len == 0) {
+                    break;
+                }
+
+                rx.stats.rx_bytes += (uint64_t)len;
+
+                if (rx.parser.length == 0) {
+                    rx.parser_started_time_us = esp_timer_get_time();
+                }
+
+                /*
+                 * If an error became visible during the read, discard
+                 * this local chunk as well as uncertain driver input.
+                 */
+                if (service_pending_events(&rx.stats)) {
+                    discard_uart_input(&rx);
+                    break;
+                }
+
+                parser_feed(&rx.parser,
+                            rx_chunk,
+                            (size_t)len,
+                            rx_on_frame,
+                            &rx,
+                            &rx.stats);
+
+                if (rx.parser.length == 0) {
+                    rx.parser_started_time_us = 0;
                 }
             }
 
-            // Nonblocking read also handles bytes whose event was lost/coalesced.
-            int len = uart_read_bytes(UART_PORT_NUM, rx_chunk,
-                                      sizeof(rx_chunk), 0);
-
-            if (len > 0 && !data_reported) {
-                // Notify the separate LCD task only after actual reception.
-                xEventGroupSetBits(resources.lifecycle_events,
-                                   PIPELINE_DATA_RX_BIT);
-                data_reported = true;
-            }
-
-            // Testing only: bytes are consumed here, not decoded into frames.
+            stats_publish(&rx.stats);
         }
     }
 
@@ -325,36 +781,200 @@ void uart_Ring_Buffer_task(void *pvParameters) {
 }
 
 
+static void lcd_print_row(uint8_t address, const char *text) {
+    char row[17];
+    size_t length = strlen(text);
+
+    if (length > 16) {
+        length = 16;
+    }
+
+    memset(row, ' ', 16);
+    memcpy(row, text, length);
+    row[16] = '\0';
+
+    lcd_send_command(address);
+    lcd_print(row);
+}
+
+// Locked increment of the display_updates counter to avoid race conditions
+static void stats_increment_display_updates(void) {
+    portENTER_CRITICAL(&stats_lock);
+    ++rx_stats.display_updates;
+    portEXIT_CRITICAL(&stats_lock);
+}
+
+static bool stats_sample_fresh(const uart_rx_stats_t *stats, int64_t now_us) {
+    return stats != NULL &&
+           !stats->stream_stale &&
+           stats->last_accepted_time_us != 0 &&
+           now_us >= stats->last_accepted_time_us &&
+           now_us - stats->last_accepted_time_us < UART_STALE_TIMEOUT_US;
+}
+
+
 void lcd_prediction_task(void *pvParameters) {
     (void)pvParameters;
 
     if (task_wait_for_start()) {
-        lcd_send_command(0x80);
-        lcd_print("WAITING FOR DATA");
-        lcd_send_command(0xC0);
-        lcd_print("UART RX TEST    ");
+        lcd_print_row(0x80, "DATA UNAVAILABLE");
+        lcd_print_row(0xC0, "S2: WAITING RX");
 
-        EventBits_t bits = xEventGroupWaitBits(
-            resources.lifecycle_events,
-            PIPELINE_DATA_RX_BIT | PIPELINE_STOP_BIT,
-            pdFALSE,
-            pdFALSE,
-            portMAX_DELAY
-        );
+        TickType_t refresh = ticks_at_least_one(UART_UI_REFRESH_MS);
+        TickType_t log_period = ticks_at_least_one(UART_STATS_PERIOD_MS);
+        TickType_t last_log = xTaskGetTickCount();
 
-        if ((bits & PIPELINE_STOP_BIT) == 0 &&
-            (bits & PIPELINE_DATA_RX_BIT) != 0) {
-            lcd_send_command(0x80);
-            lcd_print("DATA TRANSFERRED");
-            lcd_send_command(0xC0);
-            lcd_print("TEST: BYTES ONLY");
+        uint64_t displayed_frames = 0;
+        unsigned displayed_phase = 3;
+        bool have_sample = false;
+        bool showing_unavailable = true;
 
-            // Keep the message displayed without repeatedly writing to the LCD.
-            xEventGroupWaitBits(resources.lifecycle_events,
-                               PIPELINE_STOP_BIT,
-                               pdFALSE,
-                               pdTRUE,
-                               portMAX_DELAY);
+        lcd_sample_t mailbox_sample = {0};
+        decoded_sample_t sample = {0};
+
+        while ((xEventGroupGetBits(resources.lifecycle_events) &
+                PIPELINE_STOP_BIT) == 0) {
+
+            EventBits_t bits = xEventGroupWaitBits(
+                resources.lifecycle_events,
+                PIPELINE_STOP_BIT,
+                pdFALSE,
+                pdTRUE,
+                refresh
+            );
+
+            if ((bits & PIPELINE_STOP_BIT) != 0) {
+                break;
+            }
+
+            uart_rx_stats_t stats;
+            if (uart_get_rx_stats(&stats) != ESP_OK) {
+                continue;
+            }
+
+            TickType_t now = xTaskGetTickCount();
+            unsigned phase = (unsigned)((now / log_period) % 3);
+            int64_t now_us = esp_timer_get_time();
+            bool sample_fresh = stats_sample_fresh(&stats, now_us);
+
+            if (!sample_fresh) {
+                if (!showing_unavailable) {
+                    lcd_print_row(0x80, "DATA UNAVAILABLE");
+                    lcd_print_row(0xC0, "STALE UART DATA");
+                    stats_increment_display_updates();
+                }
+
+                have_sample = false;
+                showing_unavailable = true;
+            } else {
+                bool had_unavailable = showing_unavailable;
+
+                if (xQueuePeek(resources.lcd_samples,
+                               &mailbox_sample,
+                               0) == pdTRUE &&
+                    mailbox_sample.generation == stats.stream_generation &&
+                    mailbox_sample.accepted_time_us ==
+                        stats.last_accepted_time_us) {
+                    sample = mailbox_sample.sample;
+                    have_sample = true;
+                } else {
+                    have_sample = false;
+                }
+
+                if (have_sample &&
+                    (had_unavailable ||
+                     stats.accepted_frames != displayed_frames ||
+                     phase != displayed_phase)) {
+
+                    char line[32];
+                    const char phase_names[] = {'a', 'b', 'c'};
+                    int16_t voltage[] = {sample.va, sample.vb, sample.vc};
+                    int16_t current[] = {sample.ia, sample.ib, sample.ic};
+
+                    snprintf(line, sizeof(line),
+                             "S2 RAW SEQ:%3u",
+                             (unsigned)sample.seq);
+                    lcd_print_row(0x80, line);
+
+                    snprintf(line, sizeof(line),
+                             "V%c%6dI%c%6d",
+                             phase_names[phase],
+                             (int)voltage[phase],
+                             phase_names[phase],
+                             (int)current[phase]);
+                    lcd_print_row(0xC0, line);
+                    stats_increment_display_updates();
+                    displayed_frames = stats.accepted_frames;
+                    displayed_phase = phase;
+                    showing_unavailable = false;
+                }
+            }
+
+            if ((TickType_t)(now - last_log) >= log_period) {
+                last_log = now;
+                if (uart_get_rx_stats(&stats) != ESP_OK) {
+                    continue;
+                }
+
+                int64_t log_now_us = esp_timer_get_time();
+                bool log_sample_fresh = stats_sample_fresh(&stats, log_now_us);
+                int64_t sample_age_us = stats.last_accepted_time_us != 0 &&
+                                        log_now_us >= stats.last_accepted_time_us
+                                      ? log_now_us - stats.last_accepted_time_us
+                                      : -1;
+
+                ESP_LOGI(TAG,
+                         "S2 bytes=%" PRIu64
+                          " valid=%" PRIu64
+                          " accepted=%" PRIu64
+                          " duplicates=%" PRIu64
+                          " seq_gaps=%" PRIu64
+                          " display_updates=%" PRIu64
+                         " crc_bad=%" PRIu64
+                         " resync_bytes=%" PRIu64
+                         " uart_err=%" PRIu64
+                          " discards=%" PRIu64
+                          " api_err=%" PRIu64
+                           " mailbox_err=%" PRIu64
+                           " rx_peak=%" PRIu32
+                           " fresh=%d age_us=%" PRId64
+                           " generation=%" PRIu64
+                           " stale=%" PRIu64,
+                         stats.rx_bytes,
+                          stats.valid_frames,
+                          stats.accepted_frames,
+                          stats.duplicate_frames,
+                          stats.sequence_discontinuities,
+                          stats.display_updates,
+                         stats.crc_failures,
+                         stats.resync_bytes,
+                         stats.uart_errors,
+                         stats.input_discards,
+                          stats.api_errors,
+                          stats.mailbox_errors,
+                           stats.rx_high_water,
+                           log_sample_fresh,
+                           sample_age_us,
+                           stats.stream_generation,
+                           stats.stale_transitions);
+
+                if (log_sample_fresh && have_sample &&
+                    mailbox_sample.generation == stats.stream_generation &&
+                    mailbox_sample.accepted_time_us ==
+                        stats.last_accepted_time_us) {
+                    ESP_LOGI(TAG,
+                             "S2 RAW seq=%u Va=%d Vb=%d Vc=%d "
+                             "Ia=%d Ib=%d Ic=%d",
+                             (unsigned)sample.seq,
+                             (int)sample.va,
+                             (int)sample.vb,
+                             (int)sample.vc,
+                             (int)sample.ia,
+                             (int)sample.ib,
+                             (int)sample.ic);
+                }
+
+            }
         }
     }
 
