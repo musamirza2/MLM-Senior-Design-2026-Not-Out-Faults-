@@ -44,6 +44,45 @@ typedef struct {
     bool stream_stale;
 } uart_rx_stats_t;
 
+typedef enum {
+    PREDICTION_UNAVAILABLE,
+    PREDICTION_WARMUP,
+    PREDICTION_NON_ANOMALOUS,
+    PREDICTION_CLASSIFYING,
+    PREDICTION_CLASSIFIED,
+    PREDICTION_MODEL_ERROR,
+} prediction_state_t;
+
+typedef enum {
+    PREDICTION_REASON_NONE,
+    PREDICTION_REASON_CONTRACT,
+    PREDICTION_REASON_INPUT,
+    PREDICTION_REASON_FEATURES,
+    PREDICTION_REASON_MODEL,
+    PREDICTION_REASON_STOP,
+} prediction_reason_t;
+
+typedef struct {
+    prediction_state_t state;
+    prediction_reason_t reason;
+    uint64_t generation;
+    uint64_t ratio_first_ordinal;
+    uint64_t feature_first_ordinal;
+    uint64_t last_ordinal;
+    int64_t window_end_time_us;
+    int64_t completed_time_us;
+    int64_t max_age_us;
+    double distance;
+    bool score_valid;
+    int class_index; /* -1 unless CLASSIFIED; never a fabricated Healthy. */
+    uint64_t version;
+} prediction_result_t;
+
+/* Complete copies under a short lock; no model math or I/O while locked. */
+void prediction_get_result(prediction_result_t *out);
+bool prediction_publish_result(const prediction_result_t *result);
+void prediction_invalidate(uint64_t generation, prediction_reason_t reason);
+
 /* Lifecycle functions are serialized by the startup/control task. */
 esp_err_t pipeline_init(void);
 esp_err_t pipeline_start(void);

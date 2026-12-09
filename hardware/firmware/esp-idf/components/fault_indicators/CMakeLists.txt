@@ -5,8 +5,8 @@ else()
 endif()
 
 idf_component_register(
-    SRCS "src/Fault_Indicators_Led.c" "src/i2c_driver.c" "src/lcd.c" "src/lcd_stub.c"
+    SRCS "src/Fault_Indicators_Led.c" ${lcd_sources}
     INCLUDE_DIRS "include"
     REQUIRES esp_driver_gpio esp_driver_i2c drivers
-    PRIV_REQUIRES esp_rom
+    PRIV_REQUIRES esp_rom esp_timer
 )

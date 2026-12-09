@@ -46,6 +46,12 @@ esp_err_t i2c_driver_deinit(i2c_port_t port);
  */
 esp_err_t i2c_driver_probe(i2c_port_t port, uint8_t address);
 
+/* One persistent device per bus for the LCD; attach during initialization.
+ * The driver removes it on deinit. Other addresses keep transient behavior. */
+esp_err_t i2c_driver_attach(i2c_port_t port, uint8_t address);
+esp_err_t i2c_driver_write_timeout(i2c_port_t port, uint8_t address,
+                                  const uint8_t *data, size_t len, int timeout_ms);
+
 
 /**
  * @brief Write data to an I2C device.

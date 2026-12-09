@@ -29,6 +29,10 @@
 #define UART_PROCESSING_TASK_PRIORITY 8
 #define UART_UI_TASK_PRIORITY        4
 
+/* Preserve the existing slow visual-test timeout (5 s). This is NOT an
+ * approved detector deadline; restore/tune it only with bench evidence. */
+#define UART_STREAM_STALE_TIMEOUT_US (5000LL * 1000LL)
+
 // ESP32-S3 UART0 connected to the CH343 USB-to-UART bridge.
 #define UART_TX_PIN      GPIO_NUM_43
 #define UART_RX_PIN      GPIO_NUM_44
@@ -42,4 +46,3 @@
 
 
 #endif // BOARD_H
-

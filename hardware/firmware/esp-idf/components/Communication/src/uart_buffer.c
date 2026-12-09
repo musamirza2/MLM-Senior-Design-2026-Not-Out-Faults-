@@ -27,7 +27,7 @@
 #define UART_UI_REFRESH_MS 50
 #define UART_STATS_PERIOD_MS 1000
 #define UART_RX_CHUNKS_PER_PASS 16
-#define UART_STALE_TIMEOUT_US (50LL * 1000LL) * 100 // for slower rate (visual purpose only)
+#define UART_STALE_TIMEOUT_US UART_STREAM_STALE_TIMEOUT_US
 
 typedef enum {
     PIPELINE_UNINITIALIZED,
@@ -87,6 +87,8 @@ static void rx_on_reject(void *context);
 
 static portMUX_TYPE stats_lock = portMUX_INITIALIZER_UNLOCKED;
 static uart_rx_stats_t rx_stats;
+static prediction_result_t prediction_result = {.class_index = -1};
+static bool publication_enabled;
 
 static TickType_t ticks_at_least_one(uint32_t milliseconds) {
     TickType_t ticks = pdMS_TO_TICKS(milliseconds);
@@ -116,6 +118,58 @@ esp_err_t uart_get_rx_stats(uart_rx_stats_t *out) {
     portEXIT_CRITICAL(&stats_lock);
 
     return ESP_OK;
+}
+
+void prediction_get_result(prediction_result_t *out) {
+    if (out == NULL) return;
+    portENTER_CRITICAL(&stats_lock);
+    *out = prediction_result;
+    portEXIT_CRITICAL(&stats_lock);
+}
+
+bool prediction_publish_result(const prediction_result_t *result) {
+    if (result == NULL || processing_task_should_stop()) return false;
+    uart_rx_stats_t health;
+    int64_t now_us = esp_timer_get_time();
+    if (uart_get_rx_stats(&health) != ESP_OK ||
+        !prediction_result_current(result, &health, now_us)) {
+        return false;
+    }
+    portENTER_CRITICAL(&stats_lock);
+    /* Recheck the generation while copying. UI independently checks ages. */
+    bool current = publication_enabled &&
+                   result->generation == rx_stats.stream_generation &&
+                   !rx_stats.stream_stale;
+    if (current) {
+        uint64_t version = prediction_result.version + 1;
+        prediction_result = *result;
+        prediction_result.version = version;
+    }
+    portEXIT_CRITICAL(&stats_lock);
+    return current;
+}
+
+static void prediction_clear(prediction_reason_t reason) {
+    portENTER_CRITICAL(&stats_lock);
+    if (reason == PREDICTION_REASON_STOP) publication_enabled = false;
+    uint64_t version = prediction_result.version + 1;
+    prediction_result = (prediction_result_t){
+        .state = PREDICTION_UNAVAILABLE, .reason = reason,
+        .class_index = -1, .version = version,
+    };
+    portEXIT_CRITICAL(&stats_lock);
+}
+
+void prediction_invalidate(uint64_t generation, prediction_reason_t reason) {
+    portENTER_CRITICAL(&stats_lock);
+    if (publication_enabled && generation == rx_stats.stream_generation) {
+        uint64_t version = prediction_result.version + 1;
+        prediction_result = (prediction_result_t){
+            .state = PREDICTION_UNAVAILABLE, .reason = reason,
+            .generation = generation, .class_index = -1, .version = version,
+        };
+    }
+    portEXIT_CRITICAL(&stats_lock);
 }
 
 
@@ -157,8 +211,10 @@ esp_err_t pipeline_init(void) {
     // Reset counters to zero at successful initialization
     portENTER_CRITICAL(&stats_lock);
     rx_stats = (uart_rx_stats_t){0};
+    publication_enabled = false;
     portEXIT_CRITICAL(&stats_lock);
 
+    prediction_clear(PREDICTION_REASON_CONTRACT);
     resources.state = PIPELINE_INITIALIZED;
     return ESP_OK;
 }
@@ -252,6 +308,7 @@ esp_err_t pipeline_stop(void) {
     }
 
     resources.state = PIPELINE_STOPPING;
+    prediction_clear(PREDICTION_REASON_STOP);
     EventBits_t required = 0;
     if (resources.rx_task != NULL) required |= PIPELINE_RX_STOPPED_BIT;
     if (resources.ui_task != NULL) required |= PIPELINE_UI_STOPPED_BIT;
@@ -266,6 +323,8 @@ esp_err_t pipeline_stop(void) {
             return ESP_ERR_TIMEOUT;
         }
     }
+
+    prediction_clear(PREDICTION_REASON_STOP);
 
     // An acknowledgment can wake this core before the worker finishes SetBits.
     // Wait until both workers actually park before deleting their event group.
@@ -347,9 +406,12 @@ esp_err_t pipeline_start(void) {
     if (err != ESP_OK) goto fail;
 
     resources.state = PIPELINE_RUNNING;
+    portENTER_CRITICAL(&stats_lock);
+    publication_enabled = true;
+    portEXIT_CRITICAL(&stats_lock);
     xEventGroupSetBits(resources.lifecycle_events, PIPELINE_START_BIT);
     ESP_LOGI(TAG,
-             "S4 started: UART%d %d baud; FIFO=%d, RMS processing enabled",
+             "Pipeline started: UART%d %d baud; FIFO=%d, processing enabled",
              (int)UART_PORT_NUM,
              UART_BAUD_RATE,
              UART_PROCESSING_QUEUE_LENGTH);
@@ -933,20 +995,11 @@ void lcd_prediction_task(void *pvParameters) {
     (void)pvParameters;
 
     if (task_wait_for_start()) {
-        lcd_print_row(0x80, "DATA UNAVAILABLE");
-        lcd_print_row(0xC0, "S3: WAITING RX");
-
         TickType_t refresh = ticks_at_least_one(UART_UI_REFRESH_MS);
         TickType_t log_period = ticks_at_least_one(UART_STATS_PERIOD_MS);
         TickType_t last_log = xTaskGetTickCount();
 
-        uint64_t displayed_frames = 0;
-        unsigned displayed_phase = 3;
-        bool have_sample = false;
-        bool showing_unavailable = true;
-
-        lcd_sample_t mailbox_sample = {0};
-        decoded_sample_t sample = {0};
+        char displayed[2][17] = {{0}};
 
         while ((xEventGroupGetBits(resources.lifecycle_events) &
                 PIPELINE_STOP_BIT) == 0) {
@@ -969,60 +1022,58 @@ void lcd_prediction_task(void *pvParameters) {
             }
 
             TickType_t now = xTaskGetTickCount();
-            unsigned phase = (unsigned)((now / log_period) % 3);
             int64_t now_us = esp_timer_get_time();
             bool sample_fresh = stats_sample_fresh(&stats, now_us);
-
+            prediction_result_t result;
+            prediction_get_result(&result);
+            char rows[2][17] = {"DATA UNAVAILABLE", "WAITING FOR RX"};
             if (!sample_fresh) {
-                if (!showing_unavailable) {
-                    lcd_print_row(0x80, "DATA UNAVAILABLE");
-                    lcd_print_row(0xC0, "STALE UART DATA");
-                    stats_increment_display_updates();
+                if (stats.last_accepted_time_us != 0) {
+                    snprintf(rows[1], sizeof(rows[1]), "STALE UART DATA");
                 }
-
-                have_sample = false;
-                showing_unavailable = true;
+            } else if (result.reason == PREDICTION_REASON_CONTRACT) {
+                snprintf(rows[1], sizeof(rows[1]), "MODEL CONTRACT");
+            } else if (prediction_result_current(&result, &stats, now_us)) {
+                switch (result.state) {
+                    case PREDICTION_WARMUP:
+                        snprintf(rows[0], sizeof(rows[0]), "WARMING UP");
+                        snprintf(rows[1], sizeof(rows[1]), "COLLECTING DATA");
+                        break;
+                    case PREDICTION_NON_ANOMALOUS:
+                        snprintf(rows[0], sizeof(rows[0]), "NO ANOMALY");
+                        snprintf(rows[1], sizeof(rows[1]), "D:%.3f", result.distance);
+                        break;
+                    case PREDICTION_CLASSIFYING:
+                        snprintf(rows[0], sizeof(rows[0]), "CLASSIFYING");
+                        snprintf(rows[1], sizeof(rows[1]), "ANOMALY DETECTED");
+                        break;
+                    case PREDICTION_CLASSIFIED:
+                        snprintf(rows[0], sizeof(rows[0]), "CLASS: %s", model_class_name(result.class_index));
+                        snprintf(rows[1], sizeof(rows[1]), "D:%.3f", result.distance);
+                        break;
+                    default:
+                        snprintf(rows[1], sizeof(rows[1]), "MODEL ERROR");
+                        break;
+                }
             } else {
-                bool had_unavailable = showing_unavailable;
+                snprintf(rows[1], sizeof(rows[1]), "WAITING RESULT");
+            }
 
-                if (xQueuePeek(resources.lcd_samples,
-                               &mailbox_sample,
-                               0) == pdTRUE &&
-                    mailbox_sample.generation == stats.stream_generation &&
-                    mailbox_sample.accepted_time_us ==
-                        stats.last_accepted_time_us) {
-                    sample = mailbox_sample.sample;
-                    have_sample = true;
-                } else {
-                    have_sample = false;
-                }
-
-                if (have_sample &&
-                    (had_unavailable ||
-                     stats.accepted_frames != displayed_frames ||
-                     phase != displayed_phase)) {
-
-                    char line[32];
-                    const char phase_names[] = {'a', 'b', 'c'};
-                    int16_t voltage[] = {sample.va, sample.vb, sample.vc};
-                    int16_t current[] = {sample.ia, sample.ib, sample.ic};
-
-                    snprintf(line, sizeof(line),
-                             "S2 RAW SEQ:%3u",
-                             (unsigned)sample.seq);
-                    lcd_print_row(0x80, line);
-
-                    snprintf(line, sizeof(line),
-                             "V%c%6dI%c%6d",
-                             phase_names[phase],
-                             (int)voltage[phase],
-                             phase_names[phase],
-                             (int)current[phase]);
-                    lcd_print_row(0xC0, line);
-                    stats_increment_display_updates();
-                    displayed_frames = stats.accepted_frames;
-                    displayed_phase = phase;
-                    showing_unavailable = false;
+            if ((strcmp(displayed[0], rows[0]) != 0 || strcmp(displayed[1], rows[1]) != 0) &&
+                lcd_begin_update()) {
+                prediction_result_t latest;
+                prediction_get_result(&latest);
+                if (latest.version != result.version) continue;
+                for (unsigned row = 0; row < 2; ++row) {
+                    if (strcmp(displayed[row], rows[row]) != 0) {
+                        lcd_print_row(row == 0 ? 0x80 : 0xC0, rows[row]);
+                        if (lcd_get_status() != ESP_OK) {
+                            memset(displayed, 0, sizeof(displayed));
+                            break;
+                        }
+                        snprintf(displayed[row], sizeof(displayed[row]), "%s", rows[row]);
+                        stats_increment_display_updates();
+                    }
                 }
             }
 
@@ -1040,7 +1091,7 @@ void lcd_prediction_task(void *pvParameters) {
                                       : -1;
 
                 ESP_LOGI(TAG,
-                         "S3 bytes=%" PRIu64
+                          "UART bytes=%" PRIu64
                           " valid=%" PRIu64
                           " accepted=%" PRIu64
                           " duplicates=%" PRIu64
@@ -1084,25 +1135,23 @@ void lcd_prediction_task(void *pvParameters) {
                            stats.stream_generation,
                            stats.stale_transitions);
 
-                if (log_sample_fresh && have_sample &&
-                    mailbox_sample.generation == stats.stream_generation &&
-                    mailbox_sample.accepted_time_us ==
-                        stats.last_accepted_time_us) {
-                    ESP_LOGI(TAG,
-                              "S3 RAW seq=%u Va=%d Vb=%d Vc=%d "
-                             "Ia=%d Ib=%d Ic=%d",
-                             (unsigned)sample.seq,
-                             (int)sample.va,
-                             (int)sample.vb,
-                             (int)sample.vc,
-                             (int)sample.ia,
-                             (int)sample.ib,
-                             (int)sample.ic);
-                }
+                processing_snapshot_t processing;
+                processing_get_snapshot(&processing);
+                ESP_LOGI(TAG, "MODEL gate=%" PRIu64 " anomaly=%" PRIu64
+                         " lr=%" PRIu64 " errors=%" PRIu64 " invalidated=%" PRIu64,
+                         processing.gate_calls, processing.anomalies,
+                         processing.classifier_calls, processing.model_failures,
+                         processing.invalidated_results);
 
             }
         }
     }
 
+    /* Only the UI writes the LCD, including the bounded final stop render. */
+    if (lcd_begin_update()) {
+        lcd_print_row(0x80, "DATA UNAVAILABLE");
+        lcd_print_row(0xC0, "PIPELINE STOPPED");
+        if (lcd_get_status() == ESP_OK) stats_increment_display_updates();
+    }
     task_park(PIPELINE_UI_STOPPED_BIT);
 }

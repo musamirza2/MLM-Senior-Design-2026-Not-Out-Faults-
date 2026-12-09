@@ -57,3 +57,10 @@ hardware/firmware/**/sdkconfig.s3-full.old
 hardware/firmware/**/sdkconfig.s3-test
 hardware/firmware/**/build-s3-full/
 hardware/firmware/**/build-s3-test/
+execution_plan.md
+execution_plan.md
+execution_plan.md
+gated_inference_architecture.md
+integration_spec.md
+hardware/firmware/esp-idf/tools/gated_inference_handoff.md
+integration_spec.md

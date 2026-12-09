@@ -87,6 +87,14 @@ bool ratio_model_score(
         return false;
     }
 
+    *distance = NAN;
+    *anomaly = false;
+    for (unsigned n = 0; n < RATIO_WINDOW_SAMPLES; ++n) {
+        for (unsigned channel = 0; channel < 6; ++channel) {
+            if (!isfinite(samples[n][channel])) return false;
+        }
+    }
+
     double complex ia = phasor(samples, 3);
     double complex ib = phasor(samples, 4);
     double complex ic = phasor(samples, 5);

@@ -6,7 +6,6 @@
 
 #include "freertos/FreeRTOS.h"
 #include "uart_buffer.h"
-#include "mahalanobis_model.h"
 
 #define WINDOW_SIZE 80
 #define NUM_CHANNELS 6
@@ -31,7 +30,33 @@ typedef struct {
     float rms[NUM_CHANNELS];
     uint64_t reset_count;
     uint64_t rejected_count;
+    uint64_t gate_calls;
+    uint64_t anomalies;
+    uint64_t classifier_calls;
+    uint64_t model_failures;
+    uint64_t invalidated_results;
 } processing_snapshot_t;
+
+/* Immutable deployment contract. Approval is separate from numeric validity.
+ * Defaults in data.c deliberately remain unapproved until reference parity. */
+typedef struct {
+    bool approved;
+    double sample_rate_hz;
+    double fundamental_hz;
+    uint16_t feature_samples;
+    uint16_t stride;
+    float scales[NUM_CHANNELS];
+    int64_t max_age_us;
+} processing_model_config_t;
+
+bool processing_model_config_valid(const processing_model_config_t *config);
+bool processing_evaluate_window(const SampleWindow_t *win,
+                                const processing_model_config_t *config,
+                                prediction_result_t *out);
+const char *model_class_name(int index);
+bool model_predict(const double features[NUM_FEATURES], int *class_index);
+bool prediction_result_current(const prediction_result_t *result,
+                               const uart_rx_stats_t *health, int64_t now_us);
 
 void window_init(SampleWindow_t *win);
 void sample_window_reset(SampleWindow_t *win, uint64_t generation);
@@ -60,8 +85,4 @@ void processing_task_park(void);
 bool processing_receive_sample(sample_message_t *message, TickType_t wait);
 void processing_record_obsolete(void);
 
-// Make prediction
-void pred_sample(SampleWindow_t *win);
-
 #endif
-

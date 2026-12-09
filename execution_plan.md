@@ -1,5 +1,7 @@
 # UART streaming and fault-detection implementation plan
 
+> **2026-12-09 architecture update:** Read [gated_inference_architecture.md](gated_inference_architecture.md) first for the new Mahalanobis-gated logistic-regression pipeline and implementer checklist. It supersedes detector sequencing here; existing transport, lifecycle, and integration constraints remain applicable. Source-state observations below are historical, not a current build report.
+
 ## 1. Scope, authority, and current state
 
 This is an architectural handoff, not an implementation or a claim of bench validation. Complete the one-way host-to-ESP32-S3 raw-sample pipeline in `uart_data_transfer_design_report.md`, including contiguous history, the deployed classifier's feature extraction, inference, and trustworthy display status. The prototype remains advisory: no relay trips or protection-grade guarantees.

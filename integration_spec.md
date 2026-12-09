@@ -1,5 +1,7 @@
 # ESP32-S3 integration specification — implementer handoff
 
+> **2026-12-09 architecture update:** [gated_inference_architecture.md](gated_inference_architecture.md) defines the new detector sequence: waveform window -> ratios -> Mahalanobis -> anomaly-only 21-feature extraction and logistic regression -> LCD result. Its explicit detector/result-validity amendments take precedence; the transport, resource ownership, lifecycle, and hardware requirements below remain in force. Model timing/window contracts remain approval gates.
+
 ## 1. Authority, scope, and implementation status
 
 Read this with `execution_plan.md` and `uart_data_transfer_design_report.md`. This specification resolves integration ambiguities; the explicit overrides in section 2 take precedence over conflicting execution-plan instructions. It specifies work to be implemented and tested, not working firmware or measured hardware performance.

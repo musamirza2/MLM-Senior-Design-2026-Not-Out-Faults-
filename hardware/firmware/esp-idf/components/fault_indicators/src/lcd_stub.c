@@ -8,6 +8,9 @@
 static const char *TAG = "lcd_stub";
 static unsigned current_row = 1;
 
+bool lcd_begin_update(void) { return true; }
+esp_err_t lcd_get_status(void) { return ESP_OK; }
+
 void lcd_init(void)
 {
     current_row = 1;
