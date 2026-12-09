@@ -4,6 +4,7 @@
 #include <inttypes.h>
 #include "sdkconfig.h"
 #include "uart_buffer.h"
+#include "data.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -26,7 +27,7 @@
 #define UART_UI_REFRESH_MS 50
 #define UART_STATS_PERIOD_MS 1000
 #define UART_RX_CHUNKS_PER_PASS 16
-#define UART_STALE_TIMEOUT_US (50LL * 1000LL)
+#define UART_STALE_TIMEOUT_US (50LL * 1000LL) * 100 // for slower rate (visual purpose only)
 
 typedef enum {
     PIPELINE_UNINITIALIZED,
@@ -83,10 +84,6 @@ static const char *TAG = "UART_Buffer";
 
 static void stream_break_generation(rx_context_t *rx);
 static void rx_on_reject(void *context);
-
-#if CONFIG_UART_S3_TEST_CONSUMER
-static void processing_test_task(void *pvParameters);
-#endif
 
 static portMUX_TYPE stats_lock = portMUX_INITIALIZER_UNLOCKED;
 static uart_rx_stats_t rx_stats;
@@ -249,7 +246,8 @@ esp_err_t pipeline_stop(void) {
     // Lifecycle functions are control-task only; a worker cannot wait for its own stop.
     TaskHandle_t caller = xTaskGetCurrentTaskHandle();
     if ((resources.rx_task != NULL && caller == resources.rx_task) ||
-        (resources.ui_task != NULL && caller == resources.ui_task)) {
+        (resources.ui_task != NULL && caller == resources.ui_task) ||
+        (resources.processing_task != NULL && caller == resources.processing_task)) {
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -273,7 +271,9 @@ esp_err_t pipeline_stop(void) {
     // Wait until both workers actually park before deleting their event group.
     TickType_t remaining = stop_timeout_ticks();
     while ((resources.rx_task != NULL && eTaskGetState(resources.rx_task) != eSuspended) ||
-           (resources.ui_task != NULL && eTaskGetState(resources.ui_task) != eSuspended)) {
+           (resources.ui_task != NULL && eTaskGetState(resources.ui_task) != eSuspended) ||
+           (resources.processing_task != NULL &&
+            eTaskGetState(resources.processing_task) != eSuspended)) {
         if (remaining == 0) {
             ESP_LOGE(TAG, "Pipeline workers did not park; resources retained for a later retry");
             return ESP_ERR_TIMEOUT;
@@ -329,12 +329,11 @@ esp_err_t pipeline_start(void) {
                      NULL, UART_UI_TASK_PRIORITY, &resources.ui_task) != pdPASS) {
         goto fail;
     }
-#if CONFIG_UART_S3_TEST_CONSUMER
-    if (xTaskCreate(processing_test_task, "s3_consumer", UART_RX_TASK_STACK_SIZE,
-                     NULL, UART_RX_TASK_PRIORITY - 1, &resources.processing_task) != pdPASS) {
+    if (xTaskCreate(processing_task, "processing", UART_PROCESSING_TASK_STACK_SIZE,
+                     NULL, UART_PROCESSING_TASK_PRIORITY,
+                     &resources.processing_task) != pdPASS) {
         goto fail;
     }
-#endif
     if (xTaskCreate(uart_Ring_Buffer_task, "uart_rx_task", UART_RX_TASK_STACK_SIZE,
                      NULL, UART_RX_TASK_PRIORITY, &resources.rx_task) != pdPASS) {
         goto fail;
@@ -350,7 +349,7 @@ esp_err_t pipeline_start(void) {
     resources.state = PIPELINE_RUNNING;
     xEventGroupSetBits(resources.lifecycle_events, PIPELINE_START_BIT);
     ESP_LOGI(TAG,
-             "S3 started: UART%d %d baud; FIFO=%d, frame decoding enabled, no predictions",
+             "S4 started: UART%d %d baud; FIFO=%d, RMS processing enabled",
              (int)UART_PORT_NUM,
              UART_BAUD_RATE,
              UART_PROCESSING_QUEUE_LENGTH);
@@ -373,6 +372,40 @@ static void task_park(EventBits_t stopped_bit) {
     xEventGroupSetBits(resources.lifecycle_events, stopped_bit);
     // The control task deletes this worker after acknowledgment, before releasing resources.
     vTaskSuspend(NULL);
+}
+
+bool processing_task_wait_for_start(void) {
+    return task_wait_for_start();
+}
+
+bool processing_task_should_stop(void) {
+    return (xEventGroupGetBits(resources.lifecycle_events) &
+            PIPELINE_STOP_BIT) != 0;
+}
+
+void processing_task_park(void) {
+    task_park(PIPELINE_PROCESSING_STOPPED_BIT);
+}
+
+bool processing_receive_sample(sample_message_t *message, TickType_t wait) {
+    if (message == NULL || resources.processing_samples == NULL) {
+        return false;
+    }
+
+    if (xQueueReceive(resources.processing_samples, message, wait) != pdTRUE) {
+        return false;
+    }
+
+    portENTER_CRITICAL(&stats_lock);
+    ++rx_stats.consumed_samples;
+    portEXIT_CRITICAL(&stats_lock);
+    return true;
+}
+
+void processing_record_obsolete(void) {
+    portENTER_CRITICAL(&stats_lock);
+    ++rx_stats.obsolete_samples;
+    portEXIT_CRITICAL(&stats_lock);
 }
 
 static uint16_t crc16_ibm3740(const uint8_t *data, size_t length) {
@@ -641,16 +674,15 @@ static void sequence_reset(sequence_state_t *sequence) {
 }
 
 static void stream_mark_stale(rx_context_t *rx) {
-    if (rx->sequence.stale) {
-        return;
+    if (!rx->sequence.stale) {
+        sequence_reset(&rx->sequence);
+        rx->sequence.stale = true;
+        rx->stats.stream_generation = rx->sequence.generation;
+        rx->stats.stream_stale = true;
+        ++rx->stats.stale_transitions;
     }
 
-    sequence_reset(&rx->sequence);
-    rx->sequence.stale = true;
     rx->parser_started_time_us = 0;
-    rx->stats.stream_generation = rx->sequence.generation;
-    rx->stats.stream_stale = true;
-    ++rx->stats.stale_transitions;
     parser_reset(&rx->parser);
 
     if (uart_flush_input(UART_PORT_NUM) != ESP_OK) {
@@ -716,40 +748,6 @@ static void discard_uart_input(rx_context_t *rx) {
     stream_mark_stale(rx);
     ++rx->stats.input_discards;
 }
-
-#if CONFIG_UART_S3_TEST_CONSUMER
-static void processing_test_task(void *pvParameters) {
-    (void)pvParameters;
-
-    if (task_wait_for_start()) {
-        sample_message_t message;
-        while ((xEventGroupGetBits(resources.lifecycle_events) &
-                PIPELINE_STOP_BIT) == 0) {
-            if (xQueueReceive(resources.processing_samples,
-                              &message,
-                              ticks_at_least_one(10)) != pdTRUE) {
-                continue;
-            }
-
-            uart_rx_stats_t stats;
-            if (uart_get_rx_stats(&stats) != ESP_OK) {
-                continue;
-            }
-
-            portENTER_CRITICAL(&stats_lock);
-            if (message.generation >= stats.stream_generation &&
-                !stats.stream_stale) {
-                ++rx_stats.consumed_samples;
-            } else {
-                ++rx_stats.obsolete_samples;
-            }
-            portEXIT_CRITICAL(&stats_lock);
-        }
-    }
-
-    task_park(PIPELINE_PROCESSING_STOPPED_BIT);
-}
-#endif
 
 void uart_Ring_Buffer_task(void *pvParameters) {
     (void)pvParameters;
@@ -929,6 +927,7 @@ static bool stats_sample_fresh(const uart_rx_stats_t *stats, int64_t now_us) {
            now_us >= stats->last_accepted_time_us &&
            now_us - stats->last_accepted_time_us < UART_STALE_TIMEOUT_US;
 }
+
 
 void lcd_prediction_task(void *pvParameters) {
     (void)pvParameters;

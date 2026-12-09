@@ -1,7 +1,7 @@
 if(CONFIG_UART_LEGACY_CSV_TEST)
     set(communication_sources "src/uart_init.c")
 else()
-    set(communication_sources "src/uart_buffer.c")
+    set(communication_sources "src/uart_buffer.c" "src/data.c")
 endif()
 
 idf_component_register(

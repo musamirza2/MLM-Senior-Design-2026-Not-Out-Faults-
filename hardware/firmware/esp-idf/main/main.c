@@ -4,6 +4,7 @@
 #include "Fault_Indicators_Led.h"
 #include "lcd.h"
 #include "esp_log.h"
+#include "features_extraction.h"
 
 #if CONFIG_UART_LEGACY_CSV_TEST
 #include "uart_drivers.h"

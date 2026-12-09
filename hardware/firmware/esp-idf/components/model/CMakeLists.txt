@@ -1,3 +1,6 @@
 idf_component_register(
-    INCLUDE_DIRS "include"
+    SRCS
+        "src/mahalanobis_model.c"
+    INCLUDE_DIRS
+        "include"
 )
