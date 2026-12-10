@@ -3801,8 +3801,6 @@ CONFIG_WL_SECTOR_SIZE=4096
 #
 # UART application mode
 #
-# CONFIG_UART_LEGACY_CSV_TEST is not set
-CONFIG_UART_S3_TEST_CONSUMER=y
 # end of UART application mode
 
 #

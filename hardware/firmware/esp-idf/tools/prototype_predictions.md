@@ -103,6 +103,6 @@ python3 hardware/firmware/esp-idf/tools/test_lcd_errors.py
 git diff --check
 ```
 
-Observed: host tests PASS with UBSan; full ESP32-S3 binary and isolated legacy builds PASS (ESP-IDF 6.2). The waveform tests include quantization, fixed-unit conversion, all four scenarios, gate bypass/refill/error paths and result expiry. LCD host failure tests still pass. MATLAB/Octave is not installed in the implementation environment, so the actual MATLAB GUI/serial run and physical LCD/UART predictions are **not tested**. Training parity, target throughput/stack margins and accuracy remain open.
+Observed: host tests PASS with UBSan; full ESP32-S3 binary build PASS (ESP-IDF 6.2). The waveform tests include quantization, fixed-unit conversion, all four scenarios, gate bypass/refill/error paths and result expiry. LCD host failure tests still pass. MATLAB/Octave is not installed in the implementation environment, so the actual MATLAB GUI/serial run and physical LCD/UART predictions are **not tested**. Training parity, target throughput/stack margins and accuracy remain open.
 
 The old `test_uart_s4.m` count fixtures are transport/history diagnostics, not realistic model input. Their raw-count RMS expectations now require the V/count and A/count conversion above; the stale case now waits 6 seconds to exceed the current 5-second UART deadline.

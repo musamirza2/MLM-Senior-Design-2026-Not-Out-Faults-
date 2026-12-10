@@ -12,19 +12,17 @@ This is an architectural handoff, not an implementation or a claim of bench vali
 
 All firmware paths below are relative to `hardware/firmware/esp-idf/`. Proposed interfaces are contracts for the implementer; names may be adjusted consistently, but behavior and ownership must be preserved. C modules and explicit state structures are sufficient; no class hierarchy is necessary.
 
-**Structure/style constraint:** extend the existing files in place. `uart_buffer.c` is the final UART implementation; `uart_init.c` is a prior test implementation, not the mandatory hardware abstraction layer. Preserve existing public entry points and local C style, including four-space indentation, explicit error checks, FreeRTOS task functions, existing comments where accurate, and existing naming such as `RX_RING_BUFFER_Init`, `uart_Ring_Buffer_task`, `SampleWindow_t`, `window_init`, and `window_update`. Mixed existing names are not a reason for a project-wide rename. Avoid unrelated formatting, file moves, wrapper frameworks, or populating empty components merely for architectural neatness.
+**Structure/style constraint:** extend the existing files in place. `uart_buffer.c` is the sole UART implementation. Preserve existing public entry points and local C style, including four-space indentation, explicit error checks, FreeRTOS task functions, existing comments where accurate, and existing naming such as `RX_RING_BUFFER_Init`, `uart_Ring_Buffer_task`, `SampleWindow_t`, `window_init`, and `window_update`. Mixed existing names are not a reason for a project-wide rename. Avoid unrelated formatting, file moves, wrapper frameworks, or populating empty components merely for architectural neatness.
 
 ### Inspected evidence
 
 - `components/Communication/src/uart_buffer.c`: binary parser draft, incorrect header/state nesting/CRC call, unfinished continuity and sample delivery, duplicated prediction task. It is included in CMake but not selected by startup.
-- `components/Communication/src/uart_init.c` and `main/main.c`: current startup selects 21-feature CSV reception and an LCD/inference task.
 - `components/Communication/src/data.c`: unbuilt 32-record history/RMS draft, not the complete feature extractor.
 - `components/drivers/include/board.h`: **currently 921,600 baud**, 1,024-byte RX buffer, UART0 pins TX43/RX44. Its console-related baud comment is outdated.
 - `sdkconfig`: UART0 console at 115,200 baud and FreeRTOS tick rate 100 Hz. Application baud and console configuration must not compete.
 - `models/softmaxLR.py` at repository root: explicit 21-feature selection, StandardScaler fit on original CSV training split, logistic-regression export.
 - `components/model/include/model.h`: 21-input/11-output scorer plus scaling arrays; function definition is currently in a header.
 - `hardware/schematics/Data_Processing_constaints.md` at repository root: unresolved signal-processing and freshness decisions.
-- `tools/test_uart_prediction.m`: legacy CSV sender at 115,200, expects a serial `PRED` response not emitted by the inspected firmware.
 
 The repository is under active modification. Reinspect these files before implementation; do not overwrite unrelated work or assume old build artifacts represent current sources.
 
@@ -99,13 +97,12 @@ Keep `Communication`, `model`, `drivers`, and `fault_indicators` in their curren
 | `Communication/include/uart_buffer.h` | Existing public UART/task declarations; add the sample/health/config/result contracts needed across existing files. Include required types so the header is self-contained. Do not expose internal parser state unnecessarily. |
 | `Communication/src/data.c` | Finish existing history/RMS code in place; add processing task, calibration, complete feature extraction and model invocation. Processing owns `g_window`. Retain `window_init` and `window_update` names. |
 | `Communication/include/data.h` (new) | Small public interface for existing `data.c`: window types/functions needed for testing, processing initialization/task and result contracts not already in `uart_buffer.h`. One authoritative definition per shared type; avoid circular includes. |
-| `Communication/src/uart_init.c`, `include/uart_drivers.h` | Preserve as legacy CSV/UART diagnostics, excluded from final streaming build. Keep only under an explicit legacy build selection; no parallel final driver owner. Do not add new final functionality here. |
 | `components/drivers/include/board.h`, `peripherals.h` | Keep pin/port/baud/buffer configuration here; add approved stream settings as clearly grouped constants rather than a new configuration framework. |
 | `model/include/model.h` | Retain generated model and scaler initially, included by `data.c` only. Move scorer definition to `model/src/model.c` only if multiple consumers/export tooling actually require it; that small change must be separately tested. |
 | `main/main.c` | Resource construction and task startup/rollback only. |
 | `tools/` and component `test/` directories | Host binary fixture sender, reference extractor, parser/window/integration tests and results. |
 
-Retain the existing Communication dependencies on `drivers`, `model`, and `fault_indicators`; they match the current layout. Low-level driver/model/indicator components must not depend back on Communication. In the final build, Communication compiles `uart_buffer.c` and, starting at the history stage, `data.c`; it does not compile `uart_init.c`. Keep the legacy source unchanged where practical and select it instead of the binary sources only when deliberately reproducing the CSV test. `main.c` includes/selects the matching header and startup path using the same single build selection. No automatic wire-format detection and no duplicate global task symbols in either build.
+Retain the existing Communication dependencies on `drivers`, `model`, and `fault_indicators`; they match the current layout. Low-level driver/model/indicator components must not depend back on Communication. Communication compiles `uart_buffer.c` and `data.c`. No automatic wire-format detection and no duplicate global task symbols.
 
 Testability does not require moving the parser into another production module. Keep CRC/decode helpers free of UART side effects, use small functions, and test them through the component test build or an explicitly guarded internal test interface. Additional production files require a concrete size/testability justification and engineer approval, not blanket compliance with the earlier conceptual module names.
 
@@ -260,7 +257,7 @@ Some exercise notebooks define phasors/imbalance/ratios, but they are not establ
 | `display_render(state, result)` | Use existing `lcd_send_command`/`lcd_print`; overwrite/pad complete rows so old characters disappear. Never block RX. |
 | `indicator_apply(state, class)` | Approved LED mapping; unavailable distinct from Healthy; no simulated blinking loop overriding it. |
 
-Reuse existing `lcd_init`, `lcd_send_command`, `lcd_print`, `led_init` and existing low-level LED setters. Their I2C/GPIO implementations are not to be rewritten merely for this pipeline. Check driver failure handling; if the current void LCD APIs cannot report bus faults, document that limit or extend them deliberately. Retain `lcd_prediction_task` in `uart_buffer.c` and make it UI-only when processing is introduced; move its inference work into `data.c`, not its task name into a new file. The duplicate in `uart_init.c` remains legacy-only and is never linked with the final version.
+Reuse existing `lcd_init`, `lcd_send_command`, `lcd_print`, `led_init` and existing low-level LED setters. Their I2C/GPIO implementations are not to be rewritten merely for this pipeline. Check driver failure handling; if the current void LCD APIs cannot report bus faults, document that limit or extend them deliberately. Retain `lcd_prediction_task` in `uart_buffer.c` as UI-only; inference stays in `data.c`.
 
 ### H. Host/reference and export tooling (proposed MATLAB/Python entry points)
 
@@ -273,7 +270,7 @@ Reuse existing `lcd_init`, `lcd_send_command`, `lcd_print`, `led_init` and exist
 | `export_model_bundle(training_config, output_dir)` | Update current exporter to use repository-relative/argument paths and emit scorer, scaler, feature names/order, class names, model/contract IDs and training/split provenance together. Never refit scaling on test or bench input. |
 | `run_uart_validation(config)` | Fixture/corruption/rate/restart/pressure runs and machine-readable expected/observed results; telemetry captured on separate debug path. |
 
-Retain `test_uart_prediction.m` only as an explicitly separate legacy diagnostic with matched firmware mode/baud/reply behavior, or replace it. Do not auto-detect CSV and binary in the streaming parser. No second reader may share the same UART.
+Use only the binary streaming sender and protocol. Do not auto-detect multiple wire formats or add a second reader to the sample UART.
 
 ## 7. Recovery, timing, and concurrency specification
 
@@ -314,7 +311,7 @@ Before S1, the selected RX task is a safe blocking/idle bring-up task, not the u
 
 | Stage | Production changes and enabled behavior | Test Engineer usability/acceptance gate |
 |---|---|---|
-| S0: isolate final path | CMake selects `uart_buffer.c`, not `uart_init.c`; `main.c` calls `RX_RING_BUFFER_Init` and creates `uart_Ring_Buffer_task`. Correct header/includes/build errors. No processing references or model calls yet. LCD shows DATA UNAVAILABLE. | Clean build, boot and initialization-failure test. Provide port/pins/baud and a one-command/one-script setup. Confirm one installed driver, one reader, no duplicate symbols and no null queue access. Source changes are limited to final-path isolation, not a repository reorganization. |
+| S0: isolate final path | CMake selects `uart_buffer.c`; `main.c` starts the binary pipeline. Correct header/includes/build errors. No duplicate UART owner or null queue access. | Clean build, boot and initialization-failure test. Provide port/pins/baud and a one-command/one-script setup. |
 | S1: byte reception | Implement bounded reads, event handling, RX occupancy/byte/error telemetry and deliberate blocking. Keep incomplete parser/model work out of execution. Existing `lcd_prediction_task` may show status only; do not create its old inference body with an uninitialized queue. | Send known byte counts at low rate and target wire rate; confirm counts and no idle busy loop, watchdog, crashes or unbounded logs. Interrupt/error handling can be exercised before full frame processing. No assertion of frame correctness yet. |
 | S2: valid binary frames | Complete pure CRC, signed decoding, parser/resync and a matching host fixture tool inside the existing layout. Test observer receives decoded counts; detector remains disabled. | V01–V04: exact fixture, all chunk boundaries, signed channel order, garbage/bit corruption/insert/delete recovery. Engineer can see decoded values and reject counters through a guarded test observer/debug channel, without modifying production logic. No per-sample target-rate print loop. |
 | S3: continuity and freshness | Add sequence checks, generation/ordinal, stale state and nonblocking queue handoff. Use an explicitly test-only draining/stalling consumer until real processing is ready. Such consumer is not compiled into the final detector build. | V05–V07 transport portion: rollover, duplicates, gaps, mid-frame silence, forced queue/FIFO pressure. Verify invalidation even when the queue is full, no duplicate deadline refresh, and recovery on resumed frames. LCD still reports unavailable because no detector exists. |
@@ -341,7 +338,7 @@ Use a compile-time test selection or component test target for error/delay injec
 ### Detailed engineering checklist
 
 1. [ ] **Freeze contracts and capture baseline.** Record revision, existing local changes, IDF/toolchain, board/adapter. Fill decision table in section 3; allow transport work to proceed while feature provenance is unresolved. Remove stale report links or replace with real repository references.
-2. [ ] **Restore clean build and single startup path.** Resolve draft syntax/types/missing includes, remove nonexistent `uart.h`, eliminate final-build duplicate functions/private queues and unresolved placeholder externs. Keep final initialization in `uart_buffer.c`; exclude legacy `uart_init.c`. Repair and extend `data.c` in place when its stage is reached; do not relocate it or just add the broken draft to CMake.
+2. [ ] **Restore clean build and single startup path.** Resolve draft syntax/types/missing includes, remove nonexistent `uart.h`, eliminate duplicate functions/private queues and unresolved placeholder externs. Keep final initialization in `uart_buffer.c`. Repair and extend `data.c` in place when its stage is reached; do not relocate it or just add the broken draft to CMake.
 3. [ ] **Implement pure protocol library and host fixtures.** Pass CRC/reference frame, signed limits, every split boundary, multiple frames/chunk, overlap/sync-in-payload, garbage, insertion/deletion/bit corruption, and bounded-memory fuzz cases before hardware integration.
 4. [ ] **Implement health, RX task, and nonblocking handoff.** Add UART events, deadline checks, generation/ordinal propagation, coherent counters and rollback. Inject duplicate/gap/overflow/queue-full/stale conditions with fake time/driver; verify no old generation can become ready.
 5. [ ] **Implement sample history and calibration.** Tests cover N=80 and a power-of-two N, warmup, repeated wrap, chronological extraction, gap reset, count/scaling limits, numerical drift and invalid values. Verify no window spans any injected break.

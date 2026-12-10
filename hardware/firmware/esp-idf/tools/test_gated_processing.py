@@ -48,7 +48,8 @@ static inline void host_log(const char *tag, const char *fmt, ...) { (void)tag; 
             "-fsanitize=undefined", "-fno-sanitize-recover=all",
             "-I", str(include),
         ]
-        for directory in ("Communication/include", "Communication/src", "model/include", "drivers/include"):
+        for directory in ("Communication/include", "Communication/src", "model/include",
+                          "drivers/include", "fault_indicators/include"):
             command += ["-I", str(components / directory)]
         command += [str(project / "tools/test_gated_processing.c"),
                     str(components / "model/src/mahalanobis_model.c"),
