@@ -1000,8 +1000,12 @@ void lcd_prediction_task(void *pvParameters) {
         TickType_t log_period = ticks_at_least_one(UART_STATS_PERIOD_MS);
         TickType_t last_log = xTaskGetTickCount();
 
+        
         char displayed[2][17] = {{0}};
 
+        int64_t last_good_us = 0;                 // NEW: time of last valid prediction 
+        const int64_t LCD_HOLD_US = 300000;       / NEW: keep last screen up to 300 ms */
+        
         while ((xEventGroupGetBits(resources.lifecycle_events) &
                 PIPELINE_STOP_BIT) == 0) {
 
@@ -1026,9 +1030,11 @@ void lcd_prediction_task(void *pvParameters) {
             prediction_get_result(&result);
             TickType_t now = xTaskGetTickCount();
             int64_t now_us = esp_timer_get_time();
+            bool hold = false;
             bool sample_fresh = stats_sample_fresh(&stats, now_us);
             //prediction_result_t result;
             //prediction_get_result(&result);
+            last_good_us = now_us;
             char rows[2][17] = {"DATA UNAVAILABLE", "WAITING FOR RX"};
             if (!sample_fresh) {
                 if (stats.last_accepted_time_us != 0) {
@@ -1056,11 +1062,13 @@ void lcd_prediction_task(void *pvParameters) {
                         snprintf(rows[1], sizeof(rows[1]), "MODEL ERROR");
                         break;
                 }
+            } else if (last_good_us != 0 && now_us - last_good_us < LCD_HOLD_US) {
+                hold = true;                              /* NEW: brief gap, keep old screen */
             } else {
                 snprintf(rows[1], sizeof(rows[1]), "WAITING RESULT");
             }
 
-            if ((strcmp(displayed[0], rows[0]) != 0 || strcmp(displayed[1], rows[1]) != 0) &&
+            if (!hold && (strcmp(displayed[0], rows[0]) != 0 || strcmp(displayed[1], rows[1]) != 0) &&
                 lcd_begin_update()) {
                 prediction_result_t latest;
                 prediction_get_result(&latest);
