@@ -6,7 +6,7 @@
 #include "esp_err.h"
 #include "Fault_Indicators_Led.h"
 
-/* Raw signed counts, not engineering-unit volts/amperes. */
+// Raw signed counts, not engineering-unit volts/amps.
 typedef struct {
     uint8_t seq;
     int16_t va, vb, vc;
@@ -73,28 +73,28 @@ typedef struct {
     int64_t completed_time_us;
     double distance;
     bool score_valid;
-    int class_index; /* -1 unless CLASSIFIED; never a fabricated Healthy. */
+    int class_index; 
     uint64_t version;
 } prediction_result_t;
 
-/* Complete copies under a short lock; no model math or I/O while locked. */
+// Complete copies under a short lock; no model math or I/O while locked
 void prediction_get_result(prediction_result_t *out);
 bool prediction_publish_result(const prediction_result_t *result);
 void prediction_invalidate(uint64_t generation, prediction_reason_t reason);
 
-/* Lifecycle functions are serialized by the startup/control task. */
+// Lifecycle functions are serialized by the startup/control task.
 esp_err_t pipeline_init(void);
 esp_err_t pipeline_start(void);
 esp_err_t pipeline_stop(void);
 
-/* Sole initializer for the final UART driver. */
+// Sole initializer for the final UART driver.
 esp_err_t RX_RING_BUFFER_Init(void);
 
-/* Created and controlled by pipeline_start/pipeline_stop only. */
+// Created and controlled by pipeline_start/pipeline_stop only.
 void uart_Ring_Buffer_task(void *pvParameters);
 void lcd_prediction_task(void *pvParameters);
 
-/* Coherent snapshot; counters reset at successful pipeline_init(). */
+// counters reset at successful pipeline_init().
 esp_err_t uart_get_rx_stats(uart_rx_stats_t *out);
 
 #endif

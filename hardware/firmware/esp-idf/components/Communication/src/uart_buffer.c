@@ -138,7 +138,7 @@ bool prediction_publish_result(const prediction_result_t *result) {
         return false;
     }
     portENTER_CRITICAL(&stats_lock);
-    /* Recheck the generation while copying. UI independently checks ages. */
+    // Recheck the generation while copying. UI independently checks ages.
     bool current = publication_enabled &&
                    result->generation == rx_stats.stream_generation &&
                    !rx_stats.stream_stale;
@@ -649,7 +649,7 @@ static void sample_to_lcd(const decoded_sample_t *sample, void *context) {
 
     /*
      * Latest-sample diagnostic mailbox only.
-     * This is not the ordered processing queue required in S3.
+     * NEED review
      */
     if (xQueueOverwrite(resources.lcd_samples, &mailbox_sample) != pdPASS) {
         ++rx->stats.mailbox_errors;
@@ -679,7 +679,7 @@ static bool submit_processing_sample(rx_context_t *rx,
 
     if (xQueueSend(resources.processing_samples, &message, 0) != pdTRUE) {
         ++rx->stats.queue_drops;
-        /* The accepted frame was not delivered; subsequent messages start a new generation. */
+        // The accepted frame was not delivered; subsequent messages start a new generation. NEed review
         stream_break_generation(rx);
         stats_publish(&rx->stats);
         return false;
@@ -725,7 +725,7 @@ static void rx_on_frame(const decoded_sample_t *sample, void *context) {
 
     ++stats->accepted_frames;
 
-    /* Publish health before handing the message to a concurrent consumer. */
+    // Publish health before handing the message to a concurrent consumer.
     stats_publish(stats);
     (void)submit_processing_sample(rx, sample);
     sample_to_lcd(sample, rx);
@@ -791,7 +791,7 @@ static bool service_pending_events(uart_rx_stats_t *stats) {
 
     /*
      * Bounded event draining. Old UART_DATA size fields are not used
-     * as promises that those bytes are still present.
+     * that those bytes are still present.
      */
     for (unsigned i = 0; i < UART_RX_EVENT_QUEUE_SIZE; ++i) {
         if (xQueueReceive(resources.uart_events, &event, 0) != pdTRUE) {
@@ -1004,8 +1004,8 @@ void lcd_prediction_task(void *pvParameters) {
         
         char displayed[2][17] = {{0}};
 
-        int64_t last_good_us = 0;                 // NEW: time of last valid prediction 
-        const int64_t LCD_HOLD_US = 300000;       // NEW: keep last screen up to 300 ms
+        int64_t last_good_us = 0;         
+        const int64_t LCD_HOLD_US = 300000;       // keep last screen up to 300 ms
         
         while ((xEventGroupGetBits(resources.lifecycle_events) &
                 PIPELINE_STOP_BIT) == 0) {
@@ -1034,7 +1034,7 @@ void lcd_prediction_task(void *pvParameters) {
             bool hold = false;
             bool sample_fresh = stats_sample_fresh(&stats, now_us);
             //prediction_result_t result;
-            //prediction_get_result(&result);
+            //prediction_get_result(&result); // i forgot why there are here [remove in FUTure]
             
             if (!sample_fresh ||
                 !prediction_result_current(&result, &stats, now_us)) {
@@ -1050,7 +1050,7 @@ void lcd_prediction_task(void *pvParameters) {
                         break;
 
                     default:
-                        LED_fault_control(0);             // warmup/error/unavailable
+                        LED_fault_control(0);          
                     break;
                 }
             }
@@ -1085,7 +1085,7 @@ void lcd_prediction_task(void *pvParameters) {
                         break;
                 }
             } else if (last_good_us != 0 && now_us - last_good_us < LCD_HOLD_US) {
-                hold = true;                              /* NEW: brief gap, keep old screen */
+                hold = true;                          
             } else {
                 snprintf(rows[1], sizeof(rows[1]), "WAITING RESULT");
             }
@@ -1189,7 +1189,7 @@ void lcd_prediction_task(void *pvParameters) {
         }
     }
 
-    /* Only the UI writes the LCD, including the bounded final stop render. */
+    // Only the UI writes the LCD
     if (lcd_begin_update()) {
         lcd_print_row(0x80, "DATA UNAVAILABLE");
         lcd_print_row(0xC0, "PIPELINE STOPPED");

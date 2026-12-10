@@ -17,7 +17,7 @@
 #define UART_BAUD_RATE   921600 // Binary sample link; console uses native USB.
 #define RX_BUF_SIZE      1024
 
-// Initial UART pipeline resource settings (bench validation required).
+// Initial UART pipeline resource settings
 #define UART_RX_EVENT_QUEUE_SIZE     32
 #define UART_PROCESSING_QUEUE_LENGTH 128
 #define UART_RX_FIFO_FULL_THRESHOLD  17
@@ -29,8 +29,7 @@
 #define UART_PROCESSING_TASK_PRIORITY 8
 #define UART_UI_TASK_PRIORITY        4
 
-/* Preserve the existing slow visual-test timeout (5 s). This is NOT an
- * approved detector deadline; restore/tune it only with bench evidence. */
+// Preserve the existing slow visual-test timeout (5 s). subject to change in FUTURE
 #define UART_STREAM_STALE_TIMEOUT_US (5000LL * 1000LL)
 
 // ESP32-S3 UART0 connected to the CH343 USB-to-UART bridge.

@@ -17,8 +17,8 @@
 #define PROCESSING_STALE_TIMEOUT_US UART_STREAM_STALE_TIMEOUT_US
 #define MODEL_CLASSES 11
 
-/* MATLAB sends instantaneous pu * 4096. Bases are synthetic phase RMS values;
- * the sender supplies sqrt(2) * pu_RMS * sin(theta). No approval switch. */
+// MATLAB sends instantaneous pu * 4096. Bases are synthetic phase RMS values
+// the sender supplies sqrt(2) * pu_RMS * sin(theta).
 static const float channel_scales[NUM_CHANNELS] = {
     MODEL_VOLTAGE_BASE_RMS / MODEL_COUNTS_PER_PU,
     MODEL_VOLTAGE_BASE_RMS / MODEL_COUNTS_PER_PU,
@@ -30,7 +30,7 @@ static const float channel_scales[NUM_CHANNELS] = {
 static SampleWindow_t g_window;
 static processing_snapshot_t g_processing_snapshot;
 static portMUX_TYPE processing_lock = portMUX_INITIALIZER_UNLOCKED;
-/* Verified against the original-split exporter and generated weights/scaler. */
+
 static const char *const class_names[MODEL_CLASSES] = {
     "AB", "ABC", "ABG", "AG", "BC", "BCG", "BG", "CA", "CAG", "CG", "Healthy",
 };

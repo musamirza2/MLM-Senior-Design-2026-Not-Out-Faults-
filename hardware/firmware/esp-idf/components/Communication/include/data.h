@@ -11,8 +11,7 @@
 #define NUM_CHANNELS 6
 #define NUM_FEATURES 21
 
-/* Fixed experimental sender/firmware agreement, not runtime settings.
- * Training compatibility and classification accuracy are not yet validated. */
+// could change in future
 #define MODEL_SAMPLE_RATE_HZ 960
 #define MODEL_FUNDAMENTAL_HZ 60
 #define MODEL_STRIDE_SAMPLES 16
@@ -74,7 +73,7 @@ void sample_window_recompute_sums(SampleWindow_t *win);
 void processing_task(void *pvParameters);
 void processing_get_snapshot(processing_snapshot_t *out);
 
-/* Lifecycle hooks implemented by uart_buffer.c for the processing worker. */
+// Lifecycle hooks implemented by uart_buffer.c for the processing worker.
 bool processing_task_wait_for_start(void);
 bool processing_task_should_stop(void);
 void processing_task_park(void);

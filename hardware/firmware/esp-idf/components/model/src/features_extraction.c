@@ -34,7 +34,7 @@ static bool fit_fundamental(const float samples[][MODEL_CHANNELS], size_t count,
         }
     }
 
-    /* Fit a DC term as well as sine and cosine. */
+    // Fit a DC term as well as sine and cosine.
     const double cc = cc_sum - c_sum * c_sum / n;
     const double ss = ss_sum - s_sum * s_sum / n;
     const double cs = cs_sum - c_sum * s_sum / n;
