@@ -1022,11 +1022,13 @@ void lcd_prediction_task(void *pvParameters) {
                 continue;
             }
 
+            prediction_result_t result;
+            prediction_get_result(&result);
             TickType_t now = xTaskGetTickCount();
             int64_t now_us = esp_timer_get_time();
             bool sample_fresh = stats_sample_fresh(&stats, now_us);
-            prediction_result_t result;
-            prediction_get_result(&result);
+            //prediction_result_t result;
+            //prediction_get_result(&result);
             char rows[2][17] = {"DATA UNAVAILABLE", "WAITING FOR RX"};
             if (!sample_fresh) {
                 if (stats.last_accepted_time_us != 0) {

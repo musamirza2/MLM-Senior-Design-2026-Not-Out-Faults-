@@ -219,8 +219,8 @@ bool prediction_result_current(const prediction_result_t *result,
         result->window_end_time_us <= 0 ||
         result->window_end_time_us > health->last_accepted_time_us ||
         result->completed_time_us < result->window_end_time_us ||
-        now_us < result->completed_time_us ||
-        now_us - result->window_end_time_us >= MODEL_RESULT_MAX_AGE_US) return false;
+        now_us < result->completed_time_us //||  now_us - result->window_end_time_us >= MODEL_RESULT_MAX_AGE_US /// remove temp
+       ) return false;
     if (result->state == PREDICTION_CLASSIFIED) {
         return result->score_valid && isfinite(result->distance) &&
                model_class_name(result->class_index) != NULL;
@@ -389,7 +389,7 @@ void processing_task(void *pvParameters) {
 
             prediction_result_t result;
             /* Withdraw any older class before evaluating a new candidate. */
-            prediction_invalidate(window->generation, PREDICTION_REASON_INPUT);
+            //prediction_invalidate(window->generation, PREDICTION_REASON_INPUT);
             processing_evaluate_window(window, &result);
             result.completed_time_us = esp_timer_get_time();
             if (window->count >= RATIO_WINDOW_SAMPLES) last_evaluation_ordinal = window->last_ordinal;
