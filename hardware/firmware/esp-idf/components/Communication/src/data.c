@@ -16,10 +16,16 @@
 #define PROCESSING_STALE_TIMEOUT_US UART_STREAM_STALE_TIMEOUT_US
 #define MODEL_CLASSES 11
 
-/* Fill from an approved, reference-tested deployment contract, NOT sender
- * arrival timing. Zero settings keep inference unavailable during S4 tests.
- * The 21-feature draft is not yet the recovered training extractor. */
-static const processing_model_config_t model_config = {.approved = false};
+/* MATLAB sends instantaneous pu * 4096. Bases are synthetic phase RMS values;
+ * the sender supplies sqrt(2) * pu_RMS * sin(theta). No approval switch. */
+static const float channel_scales[NUM_CHANNELS] = {
+    MODEL_VOLTAGE_BASE_RMS / MODEL_COUNTS_PER_PU,
+    MODEL_VOLTAGE_BASE_RMS / MODEL_COUNTS_PER_PU,
+    MODEL_VOLTAGE_BASE_RMS / MODEL_COUNTS_PER_PU,
+    MODEL_CURRENT_BASE_RMS / MODEL_COUNTS_PER_PU,
+    MODEL_CURRENT_BASE_RMS / MODEL_COUNTS_PER_PU,
+    MODEL_CURRENT_BASE_RMS / MODEL_COUNTS_PER_PU,
+};
 static SampleWindow_t g_window;
 static processing_snapshot_t g_processing_snapshot;
 static portMUX_TYPE processing_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -31,6 +37,9 @@ static const char *const class_names[MODEL_CLASSES] = {
 _Static_assert(NUM_FEATURES == MODEL_FEATURES, "Feature dimensions disagree");
 _Static_assert(NUM_CHANNELS == MODEL_CHANNELS, "Channel dimensions disagree");
 _Static_assert(WINDOW_SIZE >= RATIO_WINDOW_SAMPLES, "History too small");
+_Static_assert(MODEL_STRIDE_SAMPLES > 0, "Stride must be positive");
+_Static_assert(MODEL_SAMPLE_RATE_HZ == MODEL_FUNDAMENTAL_HZ * RATIO_WINDOW_SAMPLES,
+               "Mahalanobis requires one cycle in 16 samples");
 
 static TickType_t processing_ticks_at_least_one(uint32_t milliseconds) {
     TickType_t ticks = pdMS_TO_TICKS(milliseconds);
@@ -171,26 +180,8 @@ static void reset_processing_window(SampleWindow_t *window, uint64_t generation,
     ++g_processing_snapshot.reset_count;
     portEXIT_CRITICAL(&processing_lock);
     publish_processing_snapshot(window, NULL, false);
-    prediction_invalidate(generation, processing_model_config_valid(&model_config)
-                          ? PREDICTION_REASON_INPUT : PREDICTION_REASON_CONTRACT);
+    prediction_invalidate(generation, PREDICTION_REASON_INPUT);
     ESP_LOGI(TAG, "S4 reset generation=%" PRIu64 " reason=%s", generation, reason);
-}
-
-bool processing_model_config_valid(const processing_model_config_t *config) {
-    if (config == NULL || !config->approved ||
-        !isfinite(config->sample_rate_hz) || !isfinite(config->fundamental_hz) ||
-        config->fundamental_hz <= 0.0 || config->sample_rate_hz <= 0.0 ||
-        fabs(config->sample_rate_hz / config->fundamental_hz - RATIO_WINDOW_SAMPLES) > 1e-6 ||
-        config->feature_samples < 3 || config->feature_samples > WINDOW_SIZE ||
-        config->stride == 0 || config->max_age_us <= 0) return false;
-    for (unsigned ch = 0; ch < NUM_CHANNELS; ++ch) {
-        if (!isfinite(config->scales[ch]) || config->scales[ch] <= 0.0f) return false;
-    }
-    for (unsigned j = 0; j < NUM_FEATURES; ++j) {
-        if (!isfinite(feature_mean[j]) || !isfinite(feature_scale[j]) ||
-            feature_scale[j] <= 0.0) return false;
-    }
-    return true;
 }
 
 const char *model_class_name(int index) {
@@ -228,8 +219,8 @@ bool prediction_result_current(const prediction_result_t *result,
         result->window_end_time_us <= 0 ||
         result->window_end_time_us > health->last_accepted_time_us ||
         result->completed_time_us < result->window_end_time_us ||
-        now_us < result->completed_time_us || result->max_age_us <= 0 ||
-        now_us - result->window_end_time_us >= result->max_age_us) return false;
+        now_us < result->completed_time_us ||
+        now_us - result->window_end_time_us >= MODEL_RESULT_MAX_AGE_US) return false;
     if (result->state == PREDICTION_CLASSIFIED) {
         return result->score_valid && isfinite(result->distance) &&
                model_class_name(result->class_index) != NULL;
@@ -245,20 +236,18 @@ bool prediction_result_current(const prediction_result_t *result,
 /* One processing owner, fixed reusable scratch. Returns true for a completed
  * decision; false leaves an explicit warmup, pending, or error state in out. */
 bool processing_evaluate_window(const SampleWindow_t *window,
-                                const processing_model_config_t *config,
                                 prediction_result_t *out) {
     if (out == NULL) return false;
     *out = (prediction_result_t){
-        .state = PREDICTION_UNAVAILABLE, .reason = PREDICTION_REASON_CONTRACT,
+        .state = PREDICTION_UNAVAILABLE, .reason = PREDICTION_REASON_INPUT,
         .class_index = -1, .distance = NAN,
     };
-    if (window == NULL || !processing_model_config_valid(config)) return false;
+    if (window == NULL) return false;
     out->state = PREDICTION_WARMUP;
     out->reason = PREDICTION_REASON_NONE;
     out->generation = window->generation;
     out->last_ordinal = window->last_ordinal;
     out->window_end_time_us = window->last_accepted_time_us;
-    out->max_age_us = config->max_age_us;
     if (window->count < RATIO_WINDOW_SAMPLES) return false;
     out->ratio_first_ordinal = window->last_ordinal - RATIO_WINDOW_SAMPLES + 1;
 
@@ -283,12 +272,12 @@ bool processing_evaluate_window(const SampleWindow_t *window,
     ++g_processing_snapshot.anomalies;
     portEXIT_CRITICAL(&processing_lock);
     out->state = PREDICTION_CLASSIFYING;
-    if (window->count < config->feature_samples) return false;
-    out->feature_first_ordinal = window->last_ordinal - config->feature_samples + 1;
+    if (!sample_window_ready(window)) return false;
+    out->feature_first_ordinal = window->last_ordinal - WINDOW_SIZE + 1;
     double features[NUM_FEATURES];
-    if (!copy_latest_samples(window, config->feature_samples, feature_samples) ||
-        !processing_features(feature_samples, config->feature_samples,
-                             config->sample_rate_hz, config->fundamental_hz, features)) {
+    if (!copy_latest_samples(window, WINDOW_SIZE, feature_samples) ||
+        !processing_features(feature_samples, WINDOW_SIZE,
+                             MODEL_SAMPLE_RATE_HZ, MODEL_FUNDAMENTAL_HZ, features)) {
         out->state = PREDICTION_MODEL_ERROR;
         out->reason = PREDICTION_REASON_FEATURES;
         return false;
@@ -314,13 +303,11 @@ void processing_task(void *pvParameters) {
     window_init(window);
     reset_processing_window(window, 0, "startup");
 
-    const bool model_enabled = processing_model_config_valid(&model_config);
-    const float diagnostic_scales[NUM_CHANNELS] = {1, 1, 1, 1, 1, 1};
-    const float *scales = model_enabled ? model_config.scales : diagnostic_scales;
     int64_t last_rms_log_us = 0;
     uint64_t last_evaluation_ordinal = 0;
     uint64_t evaluation_generation = UINT64_MAX;
-    if (!model_enabled) ESP_LOGI(TAG, "Inference unavailable: model input contract not approved");
+    ESP_LOGI(TAG, "EXPERIMENTAL predictions: 960 samples/s, 60 Hz, gate=16, features=80, stride=16");
+    ESP_LOGI(TAG, "Synthetic bases: phase V_RMS=115000 V, I_RMS=1000 A; accuracy not validated");
 
     if (processing_task_wait_for_start()) {
         while (!processing_task_should_stop()) {
@@ -369,7 +356,7 @@ void processing_task(void *pvParameters) {
                 message.sample.ia, message.sample.ib, message.sample.ic,
             };
             float decoded[NUM_CHANNELS];
-            if (!sample_decode_units(raw, scales, decoded)) {
+            if (!sample_decode_units(raw, channel_scales, decoded)) {
                 reset_processing_window(window, health.stream_generation, "invalid sample");
                 portENTER_CRITICAL(&processing_lock);
                 ++g_processing_snapshot.rejected_count;
@@ -393,18 +380,17 @@ void processing_task(void *pvParameters) {
                          rms[0], rms[1], rms[2], rms[3], rms[4], rms[5]);
             }
 
-            if (!model_enabled) continue;
             if (evaluation_generation != window->generation || window->count < RATIO_WINDOW_SAMPLES) {
                 evaluation_generation = window->generation;
                 last_evaluation_ordinal = 0;
             }
             if (last_evaluation_ordinal != 0 &&
-                window->last_ordinal - last_evaluation_ordinal < model_config.stride) continue;
+                window->last_ordinal - last_evaluation_ordinal < MODEL_STRIDE_SAMPLES) continue;
 
             prediction_result_t result;
             /* Withdraw any older class before evaluating a new candidate. */
             prediction_invalidate(window->generation, PREDICTION_REASON_INPUT);
-            processing_evaluate_window(window, &model_config, &result);
+            processing_evaluate_window(window, &result);
             result.completed_time_us = esp_timer_get_time();
             if (window->count >= RATIO_WINDOW_SAMPLES) last_evaluation_ordinal = window->last_ordinal;
             if (result.state == PREDICTION_MODEL_ERROR) {

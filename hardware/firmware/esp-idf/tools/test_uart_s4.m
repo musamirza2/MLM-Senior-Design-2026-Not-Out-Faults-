@@ -1,6 +1,8 @@
 function test_uart_s4(comPort, testName)
 % Physical S4 tests. Reset ESP32 before each independent test.
 % Example: test_uart_s4("COM15", "constant")
+% Legacy count fixtures, not prediction-accuracy tests. Prototype firmware now
+% converts counts to V/A, so old raw-count RMS expectations must be scaled.
 
 if nargin < 1
     comPort = "COM15";
@@ -36,7 +38,7 @@ switch lower(string(testName))
     case "stale"
         % First 40 samples must not survive the silence.
         send_frames(0:39, reference, false);
-        pause(0.20);
+        pause(6.0); % Current visual-test UART stale deadline is 5 seconds.
         send_frames(40:119, reference, false);
 
     case "gap"

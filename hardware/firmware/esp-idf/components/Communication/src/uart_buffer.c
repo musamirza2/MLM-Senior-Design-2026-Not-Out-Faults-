@@ -2,6 +2,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <inttypes.h>
+#include <math.h>
 #include "sdkconfig.h"
 #include "uart_buffer.h"
 #include "data.h"
@@ -214,7 +215,7 @@ esp_err_t pipeline_init(void) {
     publication_enabled = false;
     portEXIT_CRITICAL(&stats_lock);
 
-    prediction_clear(PREDICTION_REASON_CONTRACT);
+    prediction_clear(PREDICTION_REASON_INPUT);
     resources.state = PIPELINE_INITIALIZED;
     return ESP_OK;
 }
@@ -1031,8 +1032,6 @@ void lcd_prediction_task(void *pvParameters) {
                 if (stats.last_accepted_time_us != 0) {
                     snprintf(rows[1], sizeof(rows[1]), "STALE UART DATA");
                 }
-            } else if (result.reason == PREDICTION_REASON_CONTRACT) {
-                snprintf(rows[1], sizeof(rows[1]), "MODEL CONTRACT");
             } else if (prediction_result_current(&result, &stats, now_us)) {
                 switch (result.state) {
                     case PREDICTION_WARMUP:
@@ -1137,11 +1136,22 @@ void lcd_prediction_task(void *pvParameters) {
 
                 processing_snapshot_t processing;
                 processing_get_snapshot(&processing);
-                ESP_LOGI(TAG, "MODEL gate=%" PRIu64 " anomaly=%" PRIu64
-                         " lr=%" PRIu64 " errors=%" PRIu64 " invalidated=%" PRIu64,
+                prediction_get_result(&result);
+                if (uart_get_rx_stats(&stats) != ESP_OK) continue;
+                int64_t result_now_us = esp_timer_get_time();
+                bool result_current = prediction_result_current(&result, &stats, result_now_us);
+                const char *class_name = result_current && result.state == PREDICTION_CLASSIFIED
+                                       ? model_class_name(result.class_index) : "-";
+                int64_t result_age_us = result.window_end_time_us > 0 && result_now_us >= result.window_end_time_us
+                                      ? result_now_us - result.window_end_time_us : -1;
+                ESP_LOGI(TAG, "MODEL EXPERIMENTAL gate=%" PRIu64 " anomaly=%" PRIu64
+                         " lr=%" PRIu64 " errors=%" PRIu64 " invalidated=%" PRIu64
+                         " valid=%d state=%d D=%.3f class=%s result_age_us=%" PRId64,
                          processing.gate_calls, processing.anomalies,
                          processing.classifier_calls, processing.model_failures,
-                         processing.invalidated_results);
+                         processing.invalidated_results, result_current, (int)result.state,
+                         result_current && result.score_valid ? result.distance : NAN,
+                         class_name, result_age_us);
 
             }
         }

@@ -64,3 +64,6 @@ gated_inference_architecture.md
 integration_spec.md
 hardware/firmware/esp-idf/tools/gated_inference_handoff.md
 integration_spec.md
+integration_spec.md
+execution_plan.md
+.gitignore

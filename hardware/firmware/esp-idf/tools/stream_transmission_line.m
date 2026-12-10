@@ -2,9 +2,13 @@ function stream_transmission_line(comPort, fs)
 % STREAM_TRANSMISSION_LINE Continuously streams 3-phase 60 Hz waveforms over UART.
 %
 % Examples:
-%   stream_transmission_line()               % Defaults to "COM15" at 1920 Hz (32 samples/cycle)
-%   stream_transmission_line("COM15", 1920)  % 1920 Hz real-time 60 Hz simulation
-%   stream_transmission_line("COM15", 100)   % Slower 100 Hz rate for serial log inspection
+%   stream_transmission_line()              % COM15, fixed 960 samples/s
+%   stream_transmission_line("COM15")       % 16 samples per 60 Hz cycle
+%   stream_transmission_line("COM15", 960)  % Retained calling convention
+% Experimental integration, not a validated fault-classification benchmark.
+% Synthetic bases: phase-to-neutral 115 kV RMS, current 1 kA RMS.
+% Instantaneous physical value = counts/4096 * the corresponding RMS base.
+% Injected scenario names are NOT predictions. Read predictions on native USB/LCD.
 %
 % Exit controls while running:
 %   - Press 'Q' or 'Esc' (or close the control window) for a clean stop
@@ -20,13 +24,22 @@ function stream_transmission_line(comPort, fs)
         comPort = "COM15";
     end
     if nargin < 2 || isempty(fs)
-        fs = 1920; % 32 samples per 60 Hz cycle (Ts = 520.8 us)
+        fs = 960;
+    end
+    validateattributes(fs, {'numeric'}, {'scalar', 'real', 'finite'});
+    if fs ~= 960
+        error('Prototype firmware expects 960 samples/s. Use stream_transmission_line("COM15").');
     end
 
     Ts       = 1 / fs;
     f_grid   = 60;          % 60 Hz nominal system frequency
     w        = 2 * pi * f_grid;
-    PU_SCALE = 4096.0;      % Q3.12 fixed-point scaling (1.0 pu = 4096)
+    PU_SCALE = 4096.0;      % 1 instantaneous pu = 4096 counts
+    batchSamples = 16;     % One source cycle per serial write (272 bytes)
+
+    expected = uint8(sscanf('A5 5A 2A 00 00 01 00 FF FF FF 7F 00 80 34 12 5D 5C', '%x').');
+    assert(isequal(encode_frame(42, int16([0 1 -1 32767 -32768 4660])), expected), ...
+        'Binary encoder self-test failed.');
 
     % Open serial port with automatic cleanup on exit or Ctrl+C
     s = serialport(comPort, 921600, ...
@@ -52,7 +65,7 @@ function stream_transmission_line(comPort, fs)
     cleanupFig = onCleanup(@() closeIfValid(fig)); %#ok<NASGU>
 
     fmt = "Streaming 60 Hz 3-phase sine on %s (%d Hz)\n" + ...
-          "State: %s\n\n" + ...
+          "Injected: %s (not prediction)\n\n" + ...
           "Keys: [0] Healthy  [1] AG  [2] BC  [3] ABC  |  [Q / Esc] Quit";
 
     statusText = uicontrol(fig, "Style", "text", ...
@@ -64,76 +77,48 @@ function stream_transmission_line(comPort, fs)
     drawnow;
 
     fprintf("Streaming infinite 60 Hz signal on %s at %d Hz...\n", comPort, fs);
+    fprintf("EXPERIMENTAL: phase RMS base = 115000 V; current RMS base = 1000 A.\n");
+    fprintf("Healthy fixture = 115000 V RMS and 800 A RMS per phase.\n");
+    fprintf("Injecting HEALTHY at source sample 0. Read predictions on the LCD/native USB.\n");
     fprintf("Press 'Q' in the control window (or Ctrl+C here) to stop.\n");
 
     seq    = 0;
     tStart = tic;
+    pacingOffset = 0;
+    clippedSamples = 0;
 
     while isRunning
-        % Sub-millisecond pacing (avoids Windows pause() ~15 ms timer jitter)
-        targetTime = seq * Ts;
+        % Absolute cycle pacing, not one MATLAB write/pause per sample.
+        % A very late host is resynchronized rather than flooding old batches.
+        targetTime = pacingOffset + (seq + batchSamples - 1) * Ts;
         while toc(tStart) < targetTime
         end
-
-        t     = seq * Ts;
-        theta = w * t;
-
-        % Generate instantaneous 3-phase per-unit waveforms
-        switch faultMode
-            case "HEALTHY"
-                va = 1.00 * sin(theta);
-                vb = 1.00 * sin(theta - 2*pi/3);
-                vc = 1.00 * sin(theta + 2*pi/3);
-
-                ia = 0.80 * sin(theta - pi/6);
-                ib = 0.80 * sin(theta - pi/6 - 2*pi/3);
-                ic = 0.80 * sin(theta - pi/6 + 2*pi/3);
-
-            case "AG_FAULT"
-                va = 0.25 * sin(theta);                  % Phase A voltage sag
-                vb = 0.97 * sin(theta - 2*pi/3);
-                vc = 0.97 * sin(theta + 2*pi/3);
-
-                ia = 2.15 * sin(theta - pi/3);           % Phase A fault current surge
-                ib = 0.82 * sin(theta - pi/6 - 2*pi/3);
-                ic = 0.82 * sin(theta - pi/6 + 2*pi/3);
-
-            case "BC_FAULT"
-                va = 0.99 * sin(theta);
-                vb = 0.45 * sin(theta - 2*pi/3);         % Phase B & C sag
-                vc = 0.45 * sin(theta + 2*pi/3);
-
-                ia = 0.80 * sin(theta - pi/6);
-                ib = 2.10 * sin(theta - pi/2);           % High B-C fault loop current
-                ic = -ib;
-
-            case "ABC_FAULT"
-                va = 0.20 * sin(theta);                  % Symmetrical 3-phase sag
-                vb = 0.20 * sin(theta - 2*pi/3);
-                vc = 0.20 * sin(theta + 2*pi/3);
-
-                ia = 2.15 * sin(theta - pi/3);           % Symmetrical 3-phase surge
-                ib = 2.15 * sin(theta - pi/3 - 2*pi/3);
-                ic = 2.15 * sin(theta - pi/3 + 2*pi/3);
+        if toc(tStart) - targetTime > 0.1
+            pacingOffset = toc(tStart) - (seq + batchSamples - 1) * Ts;
+            fprintf("Host pacing late at sample %d; resumed without a catch-up burst.\n", seq);
         end
 
-        % Convert per-unit doubles to Q3.12 int16 counts and clamp to int16 limits
-        pu_vec = [va, vb, vc, ia, ib, ic];
-        counts = int16(max(min(round(pu_vec * PU_SCALE), 32767), -32768));
-
-        % Encode 17-byte frame and transmit over UART
-        write(s, encode_frame(seq, counts), "uint8");
-        seq = seq + 1;
-
-        % Service UI key presses and Ctrl+C once per 60 Hz cycle (every 32 frames)
-        if mod(seq, 32) == 0
-            drawnow limitrate;
+        batch = zeros(17, batchSamples, 'uint8');
+        for k = 1:batchSamples
+            theta = w * seq * Ts;
+            pu_vec = sqrt(2) * waveform_sample(theta, faultMode);
+            rawCounts = round(pu_vec * PU_SCALE);
+            clippedSamples = clippedSamples + any(rawCounts > 32767 | rawCounts < -32768);
+            counts = int16(max(min(rawCounts, 32767), -32768));
+            batch(:, k) = encode_frame(seq, counts).';
+            seq = seq + 1;
         end
+        write(s, batch(:), "uint8");
+
+        % Service fault/exit keys once per cycle. UI is not in the sample loop.
+        drawnow limitrate;
     end
 
     elapsed = toc(tStart);
     fprintf("Stopped cleanly after %d frames (%.2f s). Serial port %s closed.\n", ...
             seq, elapsed, comPort);
+    fprintf("Observed mean rate %.1f samples/s; clipped samples %d.\n", seq / elapsed, clippedSamples);
+    fprintf("After stopping, the result expires at 100 ms; UART stale timeout is 5 s.\n");
 
     % --- Nested UI Callbacks ---
     function onKeyPress(~, event)
@@ -160,10 +145,46 @@ function stream_transmission_line(comPort, fs)
     end
 
     function updateLabel()
+        fprintf("Injected %s at source sample %d (%.3f s); not a predicted class.\n", ...
+                faultMode, seq, seq * Ts);
         if isvalid(statusText)
             statusText.String = sprintf(fmt, comPort, fs, faultMode);
         end
     end
+end
+
+function point = waveform_sample(theta, faultMode)
+    % RMS-per-unit amplitudes. The caller supplies sqrt(2) for instantaneous samples.
+    switch faultMode
+        case "HEALTHY"
+            v = [1.00, 1.00, 1.00];
+            i = [0.80, 0.80, 0.80];
+            currentLag = pi/6;
+        case "AG_FAULT"
+            v = [0.25, 0.97, 0.97];
+            i = [2.15, 0.82, 0.82];
+            currentLag = pi/6;
+        case "BC_FAULT"
+            v = [0.99, 0.45, 0.45];
+            i = [0.80, 2.10, 2.10];
+            currentLag = pi/6;
+        case "ABC_FAULT"
+            v = [0.20, 0.20, 0.20];
+            i = [2.15, 2.15, 2.15];
+            currentLag = pi/3;
+        otherwise
+            error('Unknown waveform scenario.');
+    end
+    phase = [0, -2*pi/3, 2*pi/3];
+    voltage = v .* sin(theta + phase);
+    current = i .* sin(theta + phase - currentLag);
+    if faultMode == "AG_FAULT"
+        current(1) = i(1) * sin(theta - pi/3);
+    elseif faultMode == "BC_FAULT"
+        current(2) = i(2) * sin(theta - pi/2);
+        current(3) = -current(2);
+    end
+    point = [voltage, current];
 end
 
 function closeIfValid(h)

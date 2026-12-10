@@ -11,6 +11,16 @@
 #define NUM_CHANNELS 6
 #define NUM_FEATURES 21
 
+/* Fixed experimental sender/firmware agreement, not runtime settings.
+ * Training compatibility and classification accuracy are not yet validated. */
+#define MODEL_SAMPLE_RATE_HZ 960
+#define MODEL_FUNDAMENTAL_HZ 60
+#define MODEL_STRIDE_SAMPLES 16
+#define MODEL_COUNTS_PER_PU 4096.0f
+#define MODEL_VOLTAGE_BASE_RMS 115000.0f
+#define MODEL_CURRENT_BASE_RMS 1000.0f
+#define MODEL_RESULT_MAX_AGE_US (100LL * 1000LL)
+
 typedef struct {
     float samples[WINDOW_SIZE][NUM_CHANNELS];
     double sum_sq[NUM_CHANNELS];
@@ -37,21 +47,7 @@ typedef struct {
     uint64_t invalidated_results;
 } processing_snapshot_t;
 
-/* Immutable deployment contract. Approval is separate from numeric validity.
- * Defaults in data.c deliberately remain unapproved until reference parity. */
-typedef struct {
-    bool approved;
-    double sample_rate_hz;
-    double fundamental_hz;
-    uint16_t feature_samples;
-    uint16_t stride;
-    float scales[NUM_CHANNELS];
-    int64_t max_age_us;
-} processing_model_config_t;
-
-bool processing_model_config_valid(const processing_model_config_t *config);
 bool processing_evaluate_window(const SampleWindow_t *win,
-                                const processing_model_config_t *config,
                                 prediction_result_t *out);
 const char *model_class_name(int index);
 bool model_predict(const double features[NUM_FEATURES], int *class_index);

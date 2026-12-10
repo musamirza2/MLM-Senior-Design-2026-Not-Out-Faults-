@@ -57,7 +57,9 @@ static double complex phasor(
 
     for (int n = 0; n < RATIO_WINDOW_SAMPLES; ++n) {
         double angle = 2.0 * PI * n / RATIO_WINDOW_SAMPLES;
-        sum += (double)samples[n][channel] * cexp(I * angle);
+        /* Prototype ABC convention matches the feature extractor and sender.
+         * Original notebook used +j; parameters need future revalidation. */
+        sum += (double)samples[n][channel] * cexp(-I * angle);
     }
 
     return sqrt(2.0) * sum / RATIO_WINDOW_SAMPLES;

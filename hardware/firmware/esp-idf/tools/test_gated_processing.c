@@ -94,7 +94,7 @@ static void test_feature_draft(void) {
 }
 
 static void fill_ratio_window(SampleWindow_t *w, unsigned count, bool anomalous) {
-    /* Inverse sequence transform; positive-exponent detector convention. */
+    /* Inverse sequence transform; common negative-exponent ABC convention. */
     const double complex alpha = cexp(I * 2 * PI / 3);
     double complex phases[6];
     for (unsigned group = 0; group < 2; ++group) {
@@ -110,7 +110,7 @@ static void fill_ratio_window(SampleWindow_t *w, unsigned count, bool anomalous)
     for (unsigned n = 0; n < count; ++n) {
         float point[6];
         for (unsigned ch = 0; ch < 6; ++ch) {
-            point[ch] = (float)(sqrt(2.0) * creal(phases[ch] * cexp(-I * 2 * PI * n / 16)));
+            point[ch] = (float)(sqrt(2.0) * creal(phases[ch] * cexp(I * 2 * PI * n / 16)));
         }
         sample_window_push(w, point);
         w->last_ordinal = n + 1;
@@ -119,28 +119,13 @@ static void fill_ratio_window(SampleWindow_t *w, unsigned count, bool anomalous)
 }
 
 static void test_gate(void) {
-    /* TEST ONLY contract: explicitly not approval of production settings. */
-    processing_model_config_t config = {
-        .approved = true, .sample_rate_hz = 960, .fundamental_hz = 60,
-        .feature_samples = 80, .stride = 16, .scales = {1, 1, 1, 1, 1, 1},
-        .max_age_us = 100000,
-    };
-    assert(!processing_model_config_valid(&model_config));
-    assert(processing_model_config_valid(&config));
-    config.sample_rate_hz = 1920;
-    assert(!processing_model_config_valid(&config));
-    config.sample_rate_hz = 960;
-    config.scales[0] = 0;
-    assert(!processing_model_config_valid(&config));
-    config.scales[0] = 1;
-
     SampleWindow_t w;
     prediction_result_t result;
     fill_ratio_window(&w, 15, false);
-    assert(!processing_evaluate_window(&w, &config, &result));
+    assert(!processing_evaluate_window(&w, &result));
     assert(result.state == PREDICTION_WARMUP && result.class_index == -1);
     fill_ratio_window(&w, 16, false);
-    assert(processing_evaluate_window(&w, &config, &result));
+    assert(processing_evaluate_window(&w, &result));
     assert(result.state == PREDICTION_NON_ANOMALOUS && result.class_index == -1);
     assert(result.distance < 0.001);
     assert(g_processing_snapshot.classifier_calls == 0);
@@ -152,29 +137,29 @@ static void test_gate(void) {
     assert(!ratio_model_score(ratio_samples, &distance, &anomaly));
     assert(isnan(distance) && !anomaly);
     fill_ratio_window(&w, 16, true);
-    assert(!processing_evaluate_window(&w, &config, &result));
+    assert(!processing_evaluate_window(&w, &result));
     assert(result.state == PREDICTION_CLASSIFYING && result.class_index == -1);
     assert(g_processing_snapshot.classifier_calls == 0);
     fill_ratio_window(&w, 3 * WINDOW_SIZE + 5, true);
-    assert(processing_evaluate_window(&w, &config, &result));
+    assert(processing_evaluate_window(&w, &result));
     assert(result.state == PREDICTION_CLASSIFIED && model_class_name(result.class_index));
     assert(result.ratio_first_ordinal == w.last_ordinal - 15);
     assert(result.feature_first_ordinal == w.last_ordinal - 79);
     assert(g_processing_snapshot.classifier_calls == 1);
     w.samples[w.head][0] = NAN;
     /* The corrupt oldest slot belongs to the feature window, not latest 16. */
-    assert(!processing_evaluate_window(&w, &config, &result));
+    assert(!processing_evaluate_window(&w, &result));
     assert(result.state == PREDICTION_MODEL_ERROR && result.class_index == -1);
     assert(g_processing_snapshot.classifier_calls == 1);
-    assert(!processing_evaluate_window(&w, &model_config, &result));
-    assert(result.state == PREDICTION_UNAVAILABLE && result.reason == PREDICTION_REASON_CONTRACT);
+    assert(!processing_evaluate_window(NULL, &result));
+    assert(result.state == PREDICTION_UNAVAILABLE && result.class_index == -1);
     int label = -1;
     assert(model_predict(feature_mean, &label) && label == 2);
     assert(strcmp(model_class_name(label), "ABG") == 0);
     assert(model_class_name(-1) == NULL && model_class_name(11) == NULL);
     double bad[21] = {NAN};
     assert(!model_predict(bad, &label) && label == -1);
-    puts("PASS: gate bypass, anomaly/refill, wrapped views, model errors, scaler, labels, disabled contract");
+    puts("PASS: gate bypass, anomaly/refill, wrapped views, model errors, scaler, labels");
 }
 
 static void test_validity(void) {
@@ -185,7 +170,7 @@ static void test_validity(void) {
     prediction_result_t result = {
         .state = PREDICTION_CLASSIFIED, .generation = 7, .last_ordinal = 80,
         .window_end_time_us = 950000, .completed_time_us = 980000,
-        .max_age_us = 100000, .score_valid = true, .distance = 4, .class_index = 2,
+        .score_valid = true, .distance = 4, .class_index = 2,
     };
     assert(prediction_result_current(&result, &health, 1000000));
     assert(!prediction_result_current(&result, &health, 1050000));
@@ -206,11 +191,67 @@ static void test_validity(void) {
     puts("PASS: bounded lag allowed; stale/generation/age/future/invalid-label rejected");
 }
 
+static void test_prototype_waveforms(void) {
+    /* Host equivalent of the MATLAB scenarios, including quantization and
+     * firmware unit conversion. This does not execute MATLAB or a UART. */
+    const char *names[] = {"HEALTHY", "AG_FAULT", "BC_FAULT", "ABC_FAULT"};
+    const double voltages[4][3] = {{1, 1, 1}, {.25, .97, .97}, {.99, .45, .45}, {.2, .2, .2}};
+    const double currents[4][3] = {{.8, .8, .8}, {2.15, .82, .82}, {.8, 2.10, 2.10}, {2.15, 2.15, 2.15}};
+    const double phase[3] = {0, -2 * PI / 3, 2 * PI / 3};
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        SampleWindow_t w;
+        sample_window_reset(&w, 3);
+        for (unsigned n = 0; n < WINDOW_SIZE; ++n) {
+            double theta = 2 * PI * MODEL_FUNDAMENTAL_HZ * n / MODEL_SAMPLE_RATE_HZ;
+            double instantaneous[6];
+            for (unsigned ch = 0; ch < 3; ++ch) {
+                instantaneous[ch] = sqrt(2.0) * voltages[mode][ch] * sin(theta + phase[ch]);
+                double lag = mode == 3 ? PI / 3 : PI / 6;
+                instantaneous[ch + 3] = sqrt(2.0) * currents[mode][ch] * sin(theta + phase[ch] - lag);
+            }
+            if (mode == 1) instantaneous[3] = sqrt(2.0) * 2.15 * sin(theta - PI / 3);
+            if (mode == 2) {
+                instantaneous[4] = sqrt(2.0) * 2.10 * sin(theta - PI / 2);
+                instantaneous[5] = -instantaneous[4];
+            }
+            float raw[6], decoded[6];
+            for (unsigned ch = 0; ch < 6; ++ch) {
+                raw[ch] = (float)round(instantaneous[ch] * MODEL_COUNTS_PER_PU);
+                assert(raw[ch] >= -32768 && raw[ch] <= 32767);
+            }
+            assert(sample_decode_units(raw, channel_scales, decoded));
+            sample_window_push(&w, decoded);
+            w.last_ordinal = n + 1;
+            w.last_accepted_time_us = 900000;
+        }
+        float rms[6];
+        assert(sample_window_get_rms(&w, rms));
+        if (mode == 0) {
+            for (unsigned ch = 0; ch < 3; ++ch) {
+                near(rms[ch], MODEL_VOLTAGE_BASE_RMS, 20);
+                near(rms[ch + 3], 0.8 * MODEL_CURRENT_BASE_RMS, 0.2);
+            }
+        }
+        prediction_result_t result;
+        uint64_t before = g_processing_snapshot.classifier_calls;
+        assert(processing_evaluate_window(&w, &result));
+        assert(isfinite(result.distance));
+        assert(result.state == PREDICTION_NON_ANOMALOUS || result.state == PREDICTION_CLASSIFIED);
+        assert(g_processing_snapshot.classifier_calls == before + (result.state == PREDICTION_CLASSIFIED));
+        printf("Prototype fixture %s: D=%.3f gate=%s class=%s (not accuracy acceptance)\n",
+               names[mode], result.distance,
+               result.state == PREDICTION_CLASSIFIED ? "ANOMALY" : "NO_ANOMALY",
+               result.state == PREDICTION_CLASSIFIED ? model_class_name(result.class_index) : "-");
+    }
+    puts("PASS: four quantized prototype scenarios, fixed scaling, finite gated decisions");
+}
+
 int main(void) {
     test_window();
     test_feature_draft();
     test_gate();
     test_validity();
+    test_prototype_waveforms();
     puts("HOST TESTS PASS; no target scheduling, LCD or training-parity acceptance implied.");
     return 0;
 }

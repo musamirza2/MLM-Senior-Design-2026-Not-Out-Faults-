@@ -55,7 +55,6 @@ typedef enum {
 
 typedef enum {
     PREDICTION_REASON_NONE,
-    PREDICTION_REASON_CONTRACT,
     PREDICTION_REASON_INPUT,
     PREDICTION_REASON_FEATURES,
     PREDICTION_REASON_MODEL,
@@ -71,7 +70,6 @@ typedef struct {
     uint64_t last_ordinal;
     int64_t window_end_time_us;
     int64_t completed_time_us;
-    int64_t max_age_us;
     double distance;
     bool score_valid;
     int class_index; /* -1 unless CLASSIFIED; never a fabricated Healthy. */
