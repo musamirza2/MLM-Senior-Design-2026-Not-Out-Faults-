@@ -6,6 +6,7 @@
 #include "sdkconfig.h"
 #include "uart_buffer.h"
 #include "data.h"
+#include "Fault_Indicators_Led.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -1034,7 +1035,27 @@ void lcd_prediction_task(void *pvParameters) {
             bool sample_fresh = stats_sample_fresh(&stats, now_us);
             //prediction_result_t result;
             //prediction_get_result(&result);
-            LED_fault_control(result.class_index);
+            
+            if (!sample_fresh ||
+                !prediction_result_current(&result, &stats, now_us)) {
+                LED_fault_control(0);                 // all off
+            } else {
+                switch (result.state) {
+                    case PREDICTION_NON_ANOMALOUS:
+                        LED_fault_control(11);             // Healthy
+                        break;
+
+                    case PREDICTION_CLASSIFIED:
+                        LED_fault_control(result.class_index + 1);
+                        break;
+
+                    default:
+                        LED_fault_control(0);             // warmup/error/unavailable
+                    break;
+                }
+            }
+
+
             char rows[2][17] = {"DATA UNAVAILABLE", "WAITING FOR RX"};
             if (!sample_fresh) {
                 if (stats.last_accepted_time_us != 0) {

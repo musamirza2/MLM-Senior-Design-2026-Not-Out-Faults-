@@ -14,11 +14,11 @@ static const gpio_num_t led_gpios[LED_COUNT] = {
 };
 
 
-#define LED_A       BOARD_LED_1_GPIO
-#define LED_B       BOARD_LED_2_GPIO
-#define LED_C       BOARD_LED_3_GPIO
-#define LED_G       BOARD_LED_4_GPIO
-#define LED_HEALTHY BOARD_LED_5_GPIO
+#define LED_HEALTHY LED_1
+#define LED_G       LED_2
+#define LED_C       LED_3
+#define LED_B       LED_4
+#define LED_A       LED_5
 
 void led_init(void)
 {
