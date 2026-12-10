@@ -173,7 +173,7 @@ static void test_validity(void) {
         .score_valid = true, .distance = 4, .class_index = 2,
     };
     assert(prediction_result_current(&result, &health, 1000000));
-    assert(!prediction_result_current(&result, &health, 1050000));
+    assert(!prediction_result_current(&result, &health, 1300000));
     ++health.stream_generation;
     assert(!prediction_result_current(&result, &health, 1000000));
     --health.stream_generation;

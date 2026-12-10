@@ -10,7 +10,7 @@ Read this with `execution_plan.md` and `uart_data_transfer_design_report.md`. Th
 
 Target: **ESP32-S3**, ESP-IDF C/FreeRTOS. Inspected `sdkconfig` selects `esp32s3`, dual-core operation, 100 Hz FreeRTOS ticks, and no PSRAM. Exact board/module, flash size, CPU clock, IDF version, native USB connectivity and adapter performance must be recorded before physical acceptance. Do not infer them from the chip name. Never require PSRAM, DMA UART, Wi-Fi, or additional network services for this pipeline.
 
-Preserve current folders, local C style, four-space indentation, explicit errors and public names. Final UART code stays in `components/Communication/src/uart_buffer.c`; history/processing stays in `src/data.c`; legacy tests stay in `src/uart_init.c`. Do not populate empty components or rename existing entry points for consistency alone. Paths below are relative to `hardware/firmware/esp-idf/` unless stated otherwise.
+Preserve current folders, local C style, four-space indentation, explicit errors and public names. Final UART code stays in `components/Communication/src/uart_buffer.c`; history/processing stays in `src/data.c`. Do not populate empty components or rename existing entry points for consistency alone. Paths below are relative to `hardware/firmware/esp-idf/` unless stated otherwise.
 
 Stage order is **S0, S1, ..., S7** from the execution plan. “First phase” means S0 unless another stage is explicitly requested. Deliver one passed stage at a time, with identifiable source/configuration and a Test Engineer handoff. S0–S4 may proceed with transport/count-only diagnostic settings; S5 feature work and detector acceptance remain blocked until the ML input contract is approved.
 
@@ -19,7 +19,7 @@ Stage order is **S0, S1, ..., S7** from the execution plan. “First phase” me
 | ID | Decision | Reason and implementation boundary |
 |---|---|---|
 | I01 | Centralized Resource Manager is mandatory, implemented as a private C context in `uart_buffer.c`, not a new framework. | One owner for UART, queues, task handles and lifecycle prevents duplicate installation, leaks and deletion under active users. See section 5. |
-| I02 | Final and legacy source selection must be mutually exclusive and driven by one configuration option. | Current CMake compiles both UART files and both define `lcd_prediction_task`. Follow section 3, not ad hoc source edits. |
+| I02 | The binary pipeline is the only supported UART application. | One source owner avoids duplicate task symbols, startup branches and stale protocol paths. |
 | I03 | Resolve the UART0 console conflict in S0, not at the later throughput stage. | UART0 cannot simultaneously be the 921,600-baud sample peripheral and a 115,200-baud console. See section 4. |
 | I04 | Expired freshness triggers a mandatory local receive discard/reset before any further acceptance. | Overrides “discard ... if needed” in the execution-plan stale rule. Drop unread local chunk suffix as well as buffered UART input; do not re-stamp old bytes as fresh. |
 | I05 | `SampleWindow_t` is the only window type; keep existing `window_init` and `window_update`. | Conceptual `sample_window_*` names in the plan are behavior descriptions, not alternate required APIs. Use fixed bounded storage, not per-window allocation. |
@@ -31,21 +31,17 @@ Conservative generation invalidation on CRC rejection and UART line errors is se
 
 ## 3. Files, build selection, and shared declarations
 
-Introduce a single ESP-IDF project option `CONFIG_UART_LEGACY_CSV_TEST`, default **n**, with a clearly named menu in a small project/component Kconfig file. This is justified build metadata, not a source-tree reorganization. Use the option in both CMake source selection and `main.c` startup selection. Do not create a permanent stage-number option: each stage is an identifiable patch/revision with only completed behavior enabled. Fault injection has a separate test-only target/configuration and is excluded from the release image.
+The final build always selects the binary pipeline. Do not add a runtime or build-time wire-format selector. Fault injection has a separate test-only target/configuration and is excluded from the release image.
 
 | Selection | Communication source list | Header used by main | Startup |
 |---|---|---|---|
 | Default, S0–S3 | `src/uart_buffer.c` | `uart_buffer.h` | Resource setup, `RX_RING_BUFFER_Init`, safe RX task and status-only UI. S3 adds bounded test consumer in the test image only. |
 | Default, S4 onward | `src/uart_buffer.c`, `src/data.c` | `uart_buffer.h`; `data.h` only when main needs its API | Same final driver; processing replaces the temporary consumer; model enabled only after S5 parity. |
-| Explicit legacy | `src/uart_init.c` only | `uart_drivers.h` | Original `uart_init`, `uart_rx_task`, legacy `lcd_prediction_task`. No binary task/data.c linked. |
-
-Legacy mode is a preserved diagnostic, not a second supported production protocol. Its existing 115,200-baud MATLAB sender/PRED expectation is not validated by this spec; document its known mismatch instead of silently claiming regression success. Use a separate build/config directory for legacy tests to avoid confusing cached source and console settings.
-
 Keep Communication's existing `drivers`, `model`, `fault_indicators`, UART and IDF dependencies, adding only actually required components (for example `esp_timer` when used). No dependency from those low-level components back to Communication.
 
 Shared declaration ownership:
 
-- `uart_buffer.h`: self-contained includes for public types; owns raw sample/message, stream config, health snapshot, result and stats types. Declares final lifecycle, RX/UI tasks and health/result accessors. Never includes `data.h`, `model.h`, or legacy `uart_drivers.h`.
+- `uart_buffer.h`: self-contained includes for public types; owns raw sample/message, stream config, health snapshot, result and stats types. Declares final lifecycle, RX/UI tasks and health/result accessors. Never includes `data.h` or `model.h`.
 - `data.h` (new): includes `uart_buffer.h`, owns `SampleWindow_t` and processing/window APIs. `data.c` includes both its own header and `model.h` when inference is enabled. `model.h` has exactly one final translation-unit consumer.
 - `uart_buffer.c`: includes `data.h` only where required by completed processing integration; no model computation in this file. UI reads the result contract from `uart_buffer.h`.
 - `board.h` / `peripherals.h`: retain pins, UART port/baud and approved bounded constants in clearly grouped sections. Build a read-only validated configuration from these constants once; no concurrent runtime mutation.
@@ -228,3 +224,19 @@ Stage note must contain source revision/patch, exact changed files and full conf
 Required remaining decisions: exact board/native USB and adapter access; IDF version; measured baud and worst burst; physical units/count, measurement basis and expected fault extrema; stream rate/bandwidth and any anti-alias decimation; feature formulas/window/frequency/stride and low-denominator policy; model split/provenance; freshness/display/decision/recovery deadlines; sustained duration and recall tolerances. Chip identification alone does not close these gates.
 
 Top performance risk is **RX starvation/overflow within the roughly 11–15 ms byte-ring margin**, aggravated by idle polling, improper scheduling, or delayed processing. Separate confirmed resource risk is repeated I²C device allocation and fatal LCD errors. This design addresses both with event-driven reception, bounded nonblocking handoff, centralized lifetime management and the narrow UI driver correction; only profiling and fault-injection evidence can establish acceptance.
+
+## 13. Current-system assessment — firmware `73cfa9b`
+
+**Verdict: working end-to-end bench prototype; full detector acceptance remains open.** The firmware detects and classifies patterns in incoming samples; it does not forecast faults before they occur. The board operator reports fast, stable LCD updates. That confirms visual behavior on the exercised setup, not classification accuracy or a measured latency bound.
+
+| Planned stages | Current evidence | Remaining acceptance work |
+|---|---|---|
+| S0–S3: startup, UART, framing, continuity | Binary RX parses six signed channels with CRC/sequence checks and feeds a bounded, nonblocking FIFO. A prior bench log showed about 960 accepted frames/s with no CRC errors, sequence gaps or queue drops in the excerpt. | Archive revision-linked V01–V07 evidence, including induced corruption, queue pressure, silence and restart. |
+| S4: history and RMS | The processing task maintains an 80-sample history; the earlier bench log showed about 115 kV phase RMS and 800 A RMS on the synthetic input. The configured count-to-unit mapping is synthetic. | Validate production source timing, calibration and reference windows, including reset on discontinuity. |
+| S5: feature extraction | The 21-feature implementation runs, but the deployed feature definitions and scales have not been shown to match training. | Recover an independent reference or retrain/re-export from a frozen waveform-to-feature pipeline. Verify all features, scores and labels. |
+| S6: inference and LCD | A 16-sample Mahalanobis gate calls the 80-sample feature/scaler/LR path only on anomaly; LCD renders the resulting state. Visual demo works, but prior synthetic fixtures mislabeled Healthy as ABC, AG as ABG and BC as BCG. | Establish gate recall and false alarms before judging LR; ratio-only gating can lose evidence of a balanced sag/surge. Test invalidation during inference and rendering. |
+| S7: integrated rate acceptance | ESP32-S3 binary builds with ESP-IDF 6.2; six LCD host error tests pass. The current processing host suite fails at `test_validity`: the test expects expiry at 100 ms, but firmware uses 300 ms. | Agree on expiry/hold behavior, align tests and docs, then run sustained target-rate and fault-injection tests. Record end-to-end latency, loss, FIFO/ring peaks, CPU and stack/heap margins, and per-class recall/false-alarm rates against approved limits. |
+
+The current LCD hold is a **300 ms visual grace period**, not a pin-until-reset policy. It can retain the prior screen when UART is still fresh but the result is rejected, including after a generation change. Before sign-off, verify that a hold cannot carry a class across a continuity break, model failure or shutdown, and measure when it clears after sender silence. A 100 Hz constant-value step stream tests transport and display behavior, not the 960-sample/s, 60 Hz model contract.
+
+Keep centralized resource ownership, the bounded FIFO and the sole LCD writer. At 960 samples/s the 16-sample stride gives about 16.7 ms between evaluations; the 80-sample feature window spans about 83 ms of input, not a measured fault-to-display delay. Profile the worst case with every gate decision anomalous and the LCD active. The key performance risk remains a processing backlog or RX overflow during sustained load, even if an LCD hold makes the display look steady.
