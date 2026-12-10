@@ -1,8 +1,9 @@
 #include "data.h"
 #include "mahalanobis_model.h"
 #include "features_extraction.h"
-#include "model.h" /* Generated definition: one final-build consumer only. */
+#include "model.h"
 #include "board.h"
+#include "Fault_Indicators_Led.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -388,6 +389,7 @@ void processing_task(void *pvParameters) {
                 window->last_ordinal - last_evaluation_ordinal < MODEL_STRIDE_SAMPLES) continue;
 
             prediction_result_t result;
+
             /* Withdraw any older class before evaluating a new candidate. */
             //prediction_invalidate(window->generation, PREDICTION_REASON_INPUT);
             processing_evaluate_window(window, &result);

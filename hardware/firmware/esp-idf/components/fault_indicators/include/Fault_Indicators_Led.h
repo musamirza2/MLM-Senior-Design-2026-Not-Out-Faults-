@@ -19,4 +19,6 @@ void led_off(led_id_t led);
 void led_all_on(void);
 void led_all_off(void);
 
+void LED_fault_control(int fault_idx);
+
 #endif // FAULT_INDICATORS_LED_H

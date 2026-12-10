@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
+#include "Fault_Indicators_Led.h"
 
 /* Raw signed counts, not engineering-unit volts/amperes. */
 typedef struct {

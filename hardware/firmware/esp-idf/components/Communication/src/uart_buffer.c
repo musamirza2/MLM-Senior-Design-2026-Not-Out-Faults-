@@ -1034,7 +1034,7 @@ void lcd_prediction_task(void *pvParameters) {
             bool sample_fresh = stats_sample_fresh(&stats, now_us);
             //prediction_result_t result;
             //prediction_get_result(&result);
-            
+            LED_fault_control(result.class_index);
             char rows[2][17] = {"DATA UNAVAILABLE", "WAITING FOR RX"};
             if (!sample_fresh) {
                 if (stats.last_accepted_time_us != 0) {
