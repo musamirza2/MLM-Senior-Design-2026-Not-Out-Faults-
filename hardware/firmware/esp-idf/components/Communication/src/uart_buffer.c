@@ -1004,7 +1004,7 @@ void lcd_prediction_task(void *pvParameters) {
         char displayed[2][17] = {{0}};
 
         int64_t last_good_us = 0;                 // NEW: time of last valid prediction 
-        const int64_t LCD_HOLD_US = 300000;       / NEW: keep last screen up to 300 ms */
+        const int64_t LCD_HOLD_US = 300000;       // NEW: keep last screen up to 300 ms
         
         while ((xEventGroupGetBits(resources.lifecycle_events) &
                 PIPELINE_STOP_BIT) == 0) {
@@ -1034,13 +1034,14 @@ void lcd_prediction_task(void *pvParameters) {
             bool sample_fresh = stats_sample_fresh(&stats, now_us);
             //prediction_result_t result;
             //prediction_get_result(&result);
-            last_good_us = now_us;
+            
             char rows[2][17] = {"DATA UNAVAILABLE", "WAITING FOR RX"};
             if (!sample_fresh) {
                 if (stats.last_accepted_time_us != 0) {
                     snprintf(rows[1], sizeof(rows[1]), "STALE UART DATA");
                 }
             } else if (prediction_result_current(&result, &stats, now_us)) {
+                last_good_us = now_us;
                 switch (result.state) {
                     case PREDICTION_WARMUP:
                         snprintf(rows[0], sizeof(rows[0]), "WARMING UP");

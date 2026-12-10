@@ -219,7 +219,7 @@ bool prediction_result_current(const prediction_result_t *result,
         result->window_end_time_us <= 0 ||
         result->window_end_time_us > health->last_accepted_time_us ||
         result->completed_time_us < result->window_end_time_us ||
-        now_us < result->completed_time_us //||  now_us - result->window_end_time_us >= MODEL_RESULT_MAX_AGE_US /// remove temp
+        now_us < result->completed_time_us ||  now_us - result->window_end_time_us >= MODEL_RESULT_MAX_AGE_US /// remove temp
        ) return false;
     if (result->state == PREDICTION_CLASSIFIED) {
         return result->score_valid && isfinite(result->distance) &&

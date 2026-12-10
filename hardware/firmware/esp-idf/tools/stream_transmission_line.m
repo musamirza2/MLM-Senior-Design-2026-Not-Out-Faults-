@@ -121,10 +121,11 @@ function stream_transmission_line(comPort, fs)
     fprintf("After stopping, the result expires at 100 ms; UART stale timeout is 5 s.\n");
 
     % --- Nested UI Callbacks ---
-    function onKeyPress(~, event)
+    function onKeyPress(src, event)
         switch lower(event.Key)
             case {'q', 'escape'}
                 isRunning = false;
+                delete(src);
             case {'0', 'numpad0'}
                 faultMode = "HEALTHY";
                 updateLabel();
@@ -140,8 +141,9 @@ function stream_transmission_line(comPort, fs)
         end
     end
 
-    function onCloseWindow(~, ~)
+    function onCloseWindow(src, ~)
         isRunning = false;
+        delete(src);
     end
 
     function updateLabel()
