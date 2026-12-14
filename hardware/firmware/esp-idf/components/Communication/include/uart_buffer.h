@@ -73,6 +73,7 @@ typedef struct {
     int64_t completed_time_us;
     double distance;
     bool score_valid;
+    bool gate_tripped;
     int class_index; 
     uint64_t version;
 } prediction_result_t;

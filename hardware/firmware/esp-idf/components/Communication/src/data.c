@@ -265,6 +265,7 @@ bool processing_evaluate_window(const SampleWindow_t *window,
         return false;
     }
     out->score_valid = true;
+    out->gate_tripped = anomaly; // Added for gate decision
     if (!anomaly) {
         out->state = PREDICTION_NON_ANOMALOUS;
         return true;
